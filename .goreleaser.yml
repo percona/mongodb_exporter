@@ -51,7 +51,8 @@ dockers_v2:
       - "--pull"
 
 nfpms:
-  - file_name_template: "{{ .ProjectName }}-{{ .Version }}.{{ .Os }}-{{- if eq .Arch `amd64` }}64-bit{{- else }}{{ .Arch }}{{ end }}"
+  - package_name: mongodb-exporter
+    file_name_template: "{{ .ProjectName }}-{{ .Version }}.{{ .Os }}-{{- if eq .Arch `amd64` }}64-bit{{- else }}{{ .Arch }}{{ end }}"
     homepage:  https://www.percona.com/
     description: MongoDB exporter for Prometheus
     maintainer: Percona
@@ -71,3 +72,10 @@ nfpms:
         dst: /etc/default/mongodb_exporter.example
       - src: LICENSE
         dst: /usr/share/doc/mongodb_exporter/LICENSE
+    overrides:
+      rpm:
+        # The package used to be named mongodb_exporter, which is not a valid Debian package name.
+        replaces:
+          - mongodb_exporter
+        provides:
+          - mongodb_exporter

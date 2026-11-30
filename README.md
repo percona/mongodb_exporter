@@ -62,6 +62,10 @@ build
 ```
 `7c73946` is the short commit hash — snapshot builds are versioned by commit.
 
+The `.deb` and `.rpm` packages are named `mongodb-exporter` (with a dash), since underscores are not allowed in Debian package names.
+The installed binary, systemd unit and user are still called `mongodb_exporter`.
+The `.rpm` package obsoletes and provides the former `mongodb_exporter` package name, so upgrading from an older release replaces it automatically.
+
 ### Running the exporter
 If you built the exporter using the method mentioned in the previous section, the generated binaries are in `build/mongodb_exporter_linux_amd64_v1/mongodb_exporter` or `build/mongodb_exporter_darwin_arm64_v8.0/mongodb_exporter`
 
