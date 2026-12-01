@@ -64,7 +64,8 @@ build
 
 The `.deb` and `.rpm` packages are named `mongodb-exporter` (with a dash), since underscores are not allowed in Debian package names.
 The installed binary, systemd unit and user are still called `mongodb_exporter`.
-The `.rpm` package obsoletes and provides the former `mongodb_exporter` package name, so upgrading from an older release replaces it automatically.
+Both packages declare the former `mongodb_exporter` package name, so installing the new package over an older release replaces it automatically (`Obsoletes` for `.rpm`, `Replaces`/`Conflicts` for `.deb`).
+On Debian-based systems, the old `mongodb_exporter` entry may remain in `dpkg -l` in the `rc` state; run `dpkg --purge mongodb_exporter` to clear it. This does not remove the files now owned by `mongodb-exporter`.
 
 ### Running the exporter
 If you built the exporter using the method mentioned in the previous section, the generated binaries are in `build/mongodb_exporter_linux_amd64_v1/mongodb_exporter` or `build/mongodb_exporter_darwin_arm64_v8.0/mongodb_exporter`

@@ -73,11 +73,17 @@ nfpms:
       - src: LICENSE
         dst: /usr/share/doc/mongodb_exporter/LICENSE
     overrides:
+      # The package used to be named mongodb_exporter, which is not a valid Debian package name.
+      # Declare the old name so upgrades replace it instead of failing on file conflicts.
       rpm:
-        # package_name applies to all formats, so the rpm is renamed too (the dash is needed for deb).
-        # Obsolete and provide the old rpm name so upgrades from mongodb_exporter replace it cleanly.
-        # Not set for deb, where mongodb_exporter is not a valid package name.
+        # Becomes Obsoletes: mongodb_exporter, so rpm -U removes the old package.
         replaces:
           - mongodb_exporter
         provides:
+          - mongodb_exporter
+      deb:
+        # Replaces + Conflicts makes dpkg/apt take over the files and remove the old package.
+        replaces:
+          - mongodb_exporter
+        conflicts:
           - mongodb_exporter
