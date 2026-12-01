@@ -256,6 +256,34 @@ func TestConnect(t *testing.T) {
 	})
 }
 
+// With CollectAll, the very first scrape after start must already return the collectors' metrics,
+// not only mongodb_up and the exporter's own metrics (PMM-16020).
+func TestCollectAllFirstScrape(t *testing.T) {
+	exporterOpts := &Opts{
+		Logger:                 promslog.New(&promslog.Config{}),
+		URI:                    fmt.Sprintf("mongodb://127.0.0.1:%s/admin", tu.MongoDBS1PrimaryPort),
+		DirectConnect:          true,
+		DisableDefaultRegistry: true,
+		CollectAll:             true,
+	}
+
+	e := New(exporterOpts)
+
+	ts := httptest.NewServer(e.Handler())
+	defer ts.Close()
+
+	res, err := http.Get(ts.URL) //nolint:noctx
+	require.NoError(t, err)
+	body, err := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	require.NoError(t, err)
+
+	metrics := string(body)
+	assert.Contains(t, metrics, "mongodb_up")
+	assert.Contains(t, metrics, "mongodb_ss_uptime", "the first scrape must include the diagnosticdata metrics")
+	assert.Contains(t, metrics, "mongodb_rs_myState", "the first scrape must include the replicasetstatus metrics")
+}
+
 // How this test works?
 // When connected to a MongoS instance, the makeRegistry method should skip
 // adding replSetGetStatusCollector. To test that, we try to unregister a

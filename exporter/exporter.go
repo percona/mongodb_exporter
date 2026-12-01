@@ -108,6 +108,26 @@ func New(opts *Opts) *Exporter {
 		opts.Logger = promslog.New(promslogConfig)
 	}
 
+	// Resolve CollectAll here, before the first scrape copies the options into the per-request options.
+	if opts.CollectAll {
+		if len(opts.CollStatsNamespaces) == 0 {
+			opts.DiscoveringMode = true
+		}
+		opts.EnableDiagnosticData = true
+		opts.EnableDBStats = true
+		opts.EnableDBStatsFreeStorage = true
+		opts.EnableCollStats = true
+		opts.EnableTopMetrics = true
+		opts.EnableReplicasetStatus = true
+		opts.EnableReplicasetConfig = true
+		opts.EnableIndexStats = true
+		opts.EnableCurrentopMetrics = true
+		opts.EnableProfile = true
+		opts.EnableShards = true
+		opts.EnableFCV = true
+		opts.EnablePBMMetrics = true
+	}
+
 	ctx := context.Background()
 
 	exp := &Exporter{
@@ -160,110 +180,94 @@ func (e *Exporter) makeRegistry(ctx context.Context, client *mongo.Client, topol
 	limitsOk := e.opts.CollStatsLimit <= 0 || // Unlimited
 		e.getTotalCollectionsCount() <= e.opts.CollStatsLimit
 
-	if e.opts.CollectAll {
-		if len(e.opts.CollStatsNamespaces) == 0 {
-			e.opts.DiscoveringMode = true
-		}
-		e.opts.EnableDiagnosticData = true
-		e.opts.EnableDBStats = true
-		e.opts.EnableDBStatsFreeStorage = true
-		e.opts.EnableCollStats = true
-		e.opts.EnableTopMetrics = true
-		e.opts.EnableReplicasetStatus = true
-		e.opts.EnableReplicasetConfig = true
-		e.opts.EnableIndexStats = true
-		e.opts.EnableCurrentopMetrics = true
-		e.opts.EnableProfile = true
-		e.opts.EnableShards = true
-		e.opts.EnableFCV = true
-		e.opts.EnablePBMMetrics = true
-	}
+	// Work on a copy: the per-node changes below must not leak into e.opts, which every scrape reads.
+	opts := *e.opts
 
 	// arbiter only have isMaster privileges
 	if nodeType == typeArbiter {
-		e.opts.EnableDBStats = false
-		e.opts.EnableDBStatsFreeStorage = false
-		e.opts.EnableCollStats = false
-		e.opts.EnableTopMetrics = false
-		e.opts.EnableReplicasetStatus = false
-		e.opts.EnableIndexStats = false
-		e.opts.EnableCurrentopMetrics = false
-		e.opts.EnableProfile = false
-		e.opts.EnableShards = false
-		e.opts.EnableFCV = false
-		e.opts.EnablePBMMetrics = false
+		opts.EnableDBStats = false
+		opts.EnableDBStatsFreeStorage = false
+		opts.EnableCollStats = false
+		opts.EnableTopMetrics = false
+		opts.EnableReplicasetStatus = false
+		opts.EnableIndexStats = false
+		opts.EnableCurrentopMetrics = false
+		opts.EnableProfile = false
+		opts.EnableShards = false
+		opts.EnableFCV = false
+		opts.EnablePBMMetrics = false
 	}
 
 	// If we manually set the collection names we want or auto discovery is set.
-	if (len(e.opts.CollStatsNamespaces) > 0 || e.opts.DiscoveringMode) && e.opts.EnableCollStats && limitsOk && requestOpts.EnableCollStats {
-		cc := newCollectionStatsCollector(ctx, client, e.opts.Logger,
-			e.opts.DiscoveringMode,
-			topologyInfo, e.opts.CollStatsNamespaces, e.opts.CollStatsEnableDetails)
+	if (len(opts.CollStatsNamespaces) > 0 || opts.DiscoveringMode) && opts.EnableCollStats && limitsOk && requestOpts.EnableCollStats {
+		cc := newCollectionStatsCollector(ctx, client, opts.Logger,
+			opts.DiscoveringMode,
+			topologyInfo, opts.CollStatsNamespaces, opts.CollStatsEnableDetails)
 		registry.MustRegister(cc)
 	}
 
 	// If we manually set the collection names we want or auto discovery is set.
-	if (len(e.opts.IndexStatsCollections) > 0 || e.opts.DiscoveringMode) && e.opts.EnableIndexStats && limitsOk && requestOpts.EnableIndexStats {
-		ic := newIndexStatsCollector(ctx, client, e.opts.Logger,
-			e.opts.DiscoveringMode, e.opts.EnableOverrideDescendingIndex,
-			topologyInfo, e.opts.IndexStatsCollections)
+	if (len(opts.IndexStatsCollections) > 0 || opts.DiscoveringMode) && opts.EnableIndexStats && limitsOk && requestOpts.EnableIndexStats {
+		ic := newIndexStatsCollector(ctx, client, opts.Logger,
+			opts.DiscoveringMode, opts.EnableOverrideDescendingIndex,
+			topologyInfo, opts.IndexStatsCollections)
 		registry.MustRegister(ic)
 	}
 
-	if e.opts.EnableDiagnosticData && requestOpts.EnableDiagnosticData {
-		ddc := newDiagnosticDataCollector(ctx, client, e.opts.Logger,
-			e.opts.CompatibleMode, topologyInfo, dbBuildInfo, e.opts.EnableDiagnosticDataHistograms)
+	if opts.EnableDiagnosticData && requestOpts.EnableDiagnosticData {
+		ddc := newDiagnosticDataCollector(ctx, client, opts.Logger,
+			opts.CompatibleMode, topologyInfo, dbBuildInfo, opts.EnableDiagnosticDataHistograms)
 		registry.MustRegister(ddc)
 	}
 
-	if e.opts.EnableDBStats && limitsOk && requestOpts.EnableDBStats {
-		cc := newDBStatsCollector(ctx, client, e.opts.Logger,
-			e.opts.CompatibleMode, topologyInfo, nil, e.opts.EnableDBStatsFreeStorage)
+	if opts.EnableDBStats && limitsOk && requestOpts.EnableDBStats {
+		cc := newDBStatsCollector(ctx, client, opts.Logger,
+			opts.CompatibleMode, topologyInfo, nil, opts.EnableDBStatsFreeStorage)
 		registry.MustRegister(cc)
 	}
 
-	if e.opts.EnableCurrentopMetrics && nodeType != typeMongos && requestOpts.EnableCurrentopMetrics {
-		coc := newCurrentopCollector(ctx, client, e.opts.Logger,
-			e.opts.CompatibleMode, topologyInfo, e.opts.CurrentOpSlowTime)
+	if opts.EnableCurrentopMetrics && nodeType != typeMongos && requestOpts.EnableCurrentopMetrics {
+		coc := newCurrentopCollector(ctx, client, opts.Logger,
+			opts.CompatibleMode, topologyInfo, opts.CurrentOpSlowTime)
 		registry.MustRegister(coc)
 	}
 
-	if e.opts.EnableProfile && nodeType != typeMongos && limitsOk && requestOpts.EnableProfile && e.opts.ProfileTimeTS != 0 {
-		pc := newProfileCollector(ctx, client, e.opts.Logger,
-			e.opts.CompatibleMode, topologyInfo, e.opts.ProfileTimeTS)
+	if opts.EnableProfile && nodeType != typeMongos && limitsOk && requestOpts.EnableProfile && opts.ProfileTimeTS != 0 {
+		pc := newProfileCollector(ctx, client, opts.Logger,
+			opts.CompatibleMode, topologyInfo, opts.ProfileTimeTS)
 		registry.MustRegister(pc)
 	}
 
-	if e.opts.EnableTopMetrics && nodeType != typeMongos && limitsOk && requestOpts.EnableTopMetrics {
-		tc := newTopCollector(ctx, client, e.opts.Logger, topologyInfo)
+	if opts.EnableTopMetrics && nodeType != typeMongos && limitsOk && requestOpts.EnableTopMetrics {
+		tc := newTopCollector(ctx, client, opts.Logger, topologyInfo)
 		registry.MustRegister(tc)
 	}
 
 	// replSetGetStatus is not supported through mongos.
-	if e.opts.EnableReplicasetStatus && nodeType != typeMongos && requestOpts.EnableReplicasetStatus {
-		rsgsc := newReplicationSetStatusCollector(ctx, client, e.opts.Logger,
-			e.opts.CompatibleMode, topologyInfo)
+	if opts.EnableReplicasetStatus && nodeType != typeMongos && requestOpts.EnableReplicasetStatus {
+		rsgsc := newReplicationSetStatusCollector(ctx, client, opts.Logger,
+			opts.CompatibleMode, topologyInfo)
 		registry.MustRegister(rsgsc)
 	}
 
 	// replSetGetStatus is not supported through mongos.
-	if e.opts.EnableReplicasetConfig && nodeType != typeMongos && requestOpts.EnableReplicasetConfig {
-		rsgsc := newReplicationSetConfigCollector(ctx, client, e.opts.Logger,
-			e.opts.CompatibleMode, topologyInfo)
+	if opts.EnableReplicasetConfig && nodeType != typeMongos && requestOpts.EnableReplicasetConfig {
+		rsgsc := newReplicationSetConfigCollector(ctx, client, opts.Logger,
+			opts.CompatibleMode, topologyInfo)
 		registry.MustRegister(rsgsc)
 	}
-	if e.opts.EnableShards && nodeType == typeMongos && requestOpts.EnableShards {
-		sc := newShardsCollector(ctx, client, e.opts.Logger, e.opts.CompatibleMode)
+	if opts.EnableShards && nodeType == typeMongos && requestOpts.EnableShards {
+		sc := newShardsCollector(ctx, client, opts.Logger, opts.CompatibleMode)
 		registry.MustRegister(sc)
 	}
 
-	if e.opts.EnableFCV && nodeType != typeMongos {
-		fcvc := newFeatureCompatibilityCollector(ctx, client, e.opts.Logger)
+	if opts.EnableFCV && nodeType != typeMongos {
+		fcvc := newFeatureCompatibilityCollector(ctx, client, opts.Logger)
 		registry.MustRegister(fcvc)
 	}
 
-	if e.opts.EnablePBMMetrics && requestOpts.EnablePBMMetrics {
-		pbmc := newPbmCollector(ctx, client, e.opts.URI, e.opts.ConnectTimeoutMS, e.opts.Logger)
+	if opts.EnablePBMMetrics && requestOpts.EnablePBMMetrics {
+		pbmc := newPbmCollector(ctx, client, opts.URI, opts.ConnectTimeoutMS, opts.Logger)
 		registry.MustRegister(pbmc)
 	}
 
