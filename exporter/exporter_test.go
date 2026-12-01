@@ -259,6 +259,8 @@ func TestConnect(t *testing.T) {
 // With CollectAll, the very first scrape after start must already return the collectors' metrics,
 // not only mongodb_up and the exporter's own metrics (PMM-16020).
 func TestCollectAllFirstScrape(t *testing.T) {
+	t.Parallel()
+
 	exporterOpts := &Opts{
 		Logger:                 promslog.New(&promslog.Config{}),
 		URI:                    fmt.Sprintf("mongodb://127.0.0.1:%s/admin", tu.MongoDBS1PrimaryPort),
@@ -375,7 +377,15 @@ func TestMongoUpMetric(t *testing.T) {
 			e := New(exporterOpts)
 			nodeType, _ := getNodeType(ctx, client)
 			gc := newGeneralCollector(ctx, client, nodeType, e.opts.Logger)
-			r := e.makeRegistry(ctx, client, new(labelsGetterMock), *e.opts)
+
+			// Like Handler, only build the full registry when there is a client: with CollectAll
+			// the collectors it registers need one.
+			r := prometheus.NewRegistry()
+			if client != nil {
+				r = e.makeRegistry(ctx, client, new(labelsGetterMock), *e.opts)
+			} else {
+				r.MustRegister(gc)
+			}
 
 			expected := strings.NewReader(fmt.Sprintf(`
 		# HELP mongodb_up Whether MongoDB is up.
