@@ -306,8 +306,6 @@ func TestHistogramMetricsAreSkippedByDefault(t *testing.T) {
 	assert.Empty(t, metrics)
 }
 
-// ethtool reports several counters per queue whose names differ only in leading spaces,
-// which used to produce one metric name with two different help strings.
 func TestKeysCollidingAfterSanitizationStayDistinct(t *testing.T) {
 	t.Parallel()
 
@@ -323,17 +321,12 @@ func TestKeysCollidingAfterSanitizationStayDistinct(t *testing.T) {
 
 	collided, ok := metricsByName["mongodb_sys_ethtool_ens192_giant_hdr"]
 	require.True(t, ok)
-
-	// The label carries the field the value came from, so the series stay identifiable and do
-	// not get renumbered when MongoDB stops reporting one of them.
 	assert.Equal(t, map[string]float64{
 		"     giant hdr": 11,
 		"  giant hdr":    22,
 	}, valuesByLabel(collided, collisionLabel))
 }
 
-// Sanitization collapses every special character, not only whitespace, so fields differing in any
-// of them share one metric name and therefore have to share one help string as well.
 func TestCollidingFieldsShareOneDescriptor(t *testing.T) {
 	t.Parallel()
 
@@ -352,8 +345,6 @@ func TestCollidingFieldsShareOneDescriptor(t *testing.T) {
 		labelValues(collided, collisionLabel))
 }
 
-// The vmxnet3 NIC of the reported host exposes two "giant hdr" counters that differ only
-// in leading whitespace, which used to make the whole systemMetrics tree unexportable.
 func TestSystemMetricsCollisionsFromFixture(t *testing.T) {
 	t.Parallel()
 
@@ -368,14 +359,11 @@ func TestSystemMetricsCollisionsFromFixture(t *testing.T) {
 	assert.ElementsMatch(t, []string{"     giant hdr", "  giant hdr"},
 		labelValues(collided, collisionLabel))
 
-	// Counters with a unique name keep their plain identity.
 	unique, ok := metricsByName["mongodb_sys_ethtool_ens192_ucast_pkts_tx"]
 	require.True(t, ok)
 	assert.Empty(t, labelValues(unique, collisionLabel))
 }
 
-// The whole captured reply has to survive a scrape, not only the ethtool subtree, and it is the
-// only place where the 8.3 payload is walked with histograms enabled.
 func TestDiagnosticData83Gathers(t *testing.T) {
 	t.Parallel()
 
@@ -401,33 +389,73 @@ func TestDiagnosticData83Gathers(t *testing.T) {
 	}
 }
 
+// collisionGroup returns what collidingFields maps a group of fields exporting kind to.
+func collisionGroup(kind fieldKind, canonical string, fields ...string) map[exportKey]string {
+	group := map[exportKey]string{{name: canonical, kind: kind}: canonical}
+	for _, field := range fields {
+		group[exportKey{name: field, kind: kind}] = canonical
+	}
+
+	return group
+}
+
 func TestCollidingFields(t *testing.T) {
 	t.Parallel()
 
-	assert.Nil(t, collidingFields("systemMetrics.", bson.M{"a b": int64(1), "c d": int64(2)}))
-	assert.Nil(t, collidingFields("systemMetrics.", bson.M{"plain": int64(1)}))
-	assert.Nil(t, collidingFields("systemMetrics.", bson.M{"a_b": int64(1), "c_d": int64(2)}))
-	assert.Equal(t, map[string]string{"a b": "a b", "a_b": "a b"},
-		collidingFields("systemMetrics.", bson.M{
-			"a b":   int64(1),
-			"a_b":   int64(2),
-			"other": int64(3),
-		}))
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		doc    bson.M
+		want   map[exportKey]string
+	}{
+		{name: "distinct fields", prefix: "systemMetrics.", doc: bson.M{"a b": int64(1), "c d": int64(2), "a_c": int64(3)}},
+		{
+			name:   "whitespace",
+			prefix: "systemMetrics.",
+			doc:    bson.M{"a b": int64(1), "a_b": int64(2), "other": int64(3)},
+			want:   collisionGroup(exportsMetric, "a b", "a_b"),
+		},
+		{
+			name:   "trailing special character",
+			prefix: "systemMetrics.ethtool.ens192.",
+			doc:    bson.M{"giant hdr": int64(1), "giant hdr#": int64(2)},
+			want:   collisionGroup(exportsMetric, "giant hdr", "giant hdr#"),
+		},
+		{
+			name:   "underscore run",
+			prefix: "systemMetrics.",
+			doc:    bson.M{"a__b": int64(1), "a_b": int64(2)},
+			want:   collisionGroup(exportsMetric, "a__b", "a_b"),
+		},
+		{
+			name:   "documents and arrays",
+			prefix: "systemMetrics.",
+			doc:    bson.M{"a b": bson.M{}, "a_b": primitive.A{}},
+			want:   collisionGroup(exportsSubtree, "a b", "a_b"),
+		},
+		{name: "document and metric", prefix: "systemMetrics.", doc: bson.M{"a b": bson.M{"x": int64(1)}, "a_b": int64(2)}},
+		{name: "text and metric", prefix: "systemMetrics.", doc: bson.M{"a b": "text", "a_b": int64(2)}},
+		{name: "metrics exported as a label value", prefix: "systemMetrics.disks.", doc: bson.M{"a b": int64(1), "a_b": int64(2)}},
+		{
+			name:   "documents next to metrics exported as a label value",
+			prefix: "systemMetrics.disks.",
+			doc:    bson.M{"dm-0": bson.M{}, "dm_0": bson.M{}},
+			want:   collisionGroup(exportsSubtree, "dm-0", "dm_0"),
+		},
+		{
+			name:   "documents exported as a label value",
+			prefix: "collstats.storageStats.indexDetails.",
+			doc:    bson.M{"a.b_1": bson.M{}, "a_b_1": bson.M{}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	// prometheusize also drops a trailing underscore and collapses underscore runs, so fields
-	// differing only there end up sharing one metric name.
-	assert.Equal(t, map[string]string{"giant hdr": "giant hdr", "giant hdr#": "giant hdr"},
-		collidingFields("systemMetrics.ethtool.ens192.", bson.M{
-			"giant hdr":  int64(1),
-			"giant hdr#": int64(2),
-		}))
-	assert.Equal(t, map[string]string{"a__b": "a__b", "a_b": "a__b"},
-		collidingFields("systemMetrics.", bson.M{"a__b": int64(1), "a_b": int64(2)}))
+			assert.Equal(t, tc.want, collidingFields(tc.prefix, tc.doc))
+		})
+	}
 }
 
-// Index names are user controlled and two of them can sanitize to the same string. They are
-// exported as an index_name label value, so they never collide in the metric name and must not
-// be given a collision label either: only a part of the family would carry it.
 func TestFieldsExportedAsLabelValuesAreNotIndexed(t *testing.T) {
 	t.Parallel()
 
@@ -445,8 +473,99 @@ func TestFieldsExportedAsLabelValuesAreNotIndexed(t *testing.T) {
 	assert.Empty(t, labelValues(sizes, collisionLabel))
 }
 
-// A collision inside documents that collided themselves keeps both fields in the label, quoted, so
-// that a field name containing a dot cannot make two paths read the same.
+func TestCollidingDocumentsNextToLabelValues(t *testing.T) {
+	t.Parallel()
+
+	metricsByName := gatherMetrics(t, makeMetrics("systemMetrics", bson.M{
+		"disks": bson.M{
+			"dm-0": bson.M{"reads": int64(1)},
+			"dm_0": bson.M{"reads": int64(2)},
+			"sda":  bson.M{"reads": int64(3)},
+		},
+	}, nil, false))
+
+	collided, ok := metricsByName["mongodb_sys_disks_dm_0_reads"]
+	require.True(t, ok)
+	assert.Equal(t, map[string]float64{"dm-0": 1, "dm_0": 2}, valuesByLabel(collided, collisionLabel))
+
+	unique, ok := metricsByName["mongodb_sys_disks_sda_reads"]
+	require.True(t, ok)
+	assert.Empty(t, labelValues(unique, collisionLabel))
+}
+
+func TestFieldsOfDifferentKindsDoNotCollide(t *testing.T) {
+	t.Parallel()
+
+	metricsByName := gatherMetrics(t, makeMetrics("systemMetrics.ethtool", bson.M{
+		"eth0": bson.M{
+			"a b": bson.M{"x": int64(1)},
+			"a_b": int64(2),
+			"c d": "text",
+			"c_d": int64(3),
+		},
+	}, nil, false))
+
+	for name, help := range map[string]string{
+		"mongodb_sys_ethtool_eth0_a_b":   "systemMetrics.ethtool.eth0.a_b",
+		"mongodb_sys_ethtool_eth0_a_b_x": "systemMetrics.ethtool.eth0.a b.x",
+		"mongodb_sys_ethtool_eth0_c_d":   "systemMetrics.ethtool.eth0.c_d",
+	} {
+		family, ok := metricsByName[name]
+		require.True(t, ok, name)
+		assert.Equal(t, help, family.GetHelp(), name)
+		assert.Empty(t, labelValues(family, collisionLabel), name)
+	}
+}
+
+func TestHistogramChecksUseTheRealField(t *testing.T) {
+	t.Parallel()
+
+	doc := bson.M{
+		"#histograms": bson.M{"x": int64(1)},
+		"histograms": bson.M{"micros": primitive.A{
+			bson.M{"lowerBound": int64(0), "count": int64(1)},
+			bson.M{"lowerBound": int64(1024), "count": int64(2)},
+		}},
+	}
+
+	for _, tc := range []struct {
+		name              string
+		includeHistograms bool
+		buckets           int
+	}{
+		{name: "without histograms"},
+		{name: "with histograms", includeHistograms: true, buckets: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			metricsByName := gatherMetrics(t, makeMetricsWithHistograms("serverStatus.metrics.query.cbr",
+				doc, nil, false, tc.includeHistograms))
+
+			assert.Contains(t, metricsByName, "mongodb_ss_metrics_query_cbr_histograms_x")
+			assert.NotContains(t, metricsByName, "mongodb_ss_metrics_query_cbr_histograms_micros_lowerBound")
+			assert.Len(t, metricsByName["mongodb_ss_metrics_query_cbr_histograms_micros_count"].GetMetric(), tc.buckets)
+		})
+	}
+}
+
+func TestCollidingFieldsSkipTheSpecialConversions(t *testing.T) {
+	t.Parallel()
+
+	metricsByName := gatherMetrics(t, makeMetrics("serverStatus.opLatencies", bson.M{
+		"reads":  bson.M{"ops": int64(1), "ops#": int64(2)},
+		"writes": bson.M{"ops": int64(3)},
+	}, nil, false))
+
+	collided, ok := metricsByName["mongodb_ss_opLatencies_reads_ops"]
+	require.True(t, ok)
+	assert.Equal(t, map[string]float64{"ops": 1, "ops#": 2}, valuesByLabel(collided, collisionLabel))
+
+	converted, ok := metricsByName["mongodb_ss_opLatencies_ops"]
+	require.True(t, ok)
+	assert.Equal(t, map[string]float64{"writes": 3}, valuesByLabel(converted, "op_type"))
+}
+
 func TestNestedCollisionsStayDistinct(t *testing.T) {
 	t.Parallel()
 
@@ -465,9 +584,6 @@ func TestNestedCollisionsStayDistinct(t *testing.T) {
 	}, valuesByLabel(collided, collisionLabel))
 }
 
-// Array entries, and the documents whose keys are exported as a label value, share their metric
-// names. A collision found in one of them only has to label the same field everywhere else as
-// well, otherwise the family has two label sets and the registry rejects the whole scrape.
 func TestCollisionLabelsCoverTheWholeFamily(t *testing.T) {
 	t.Parallel()
 
@@ -489,14 +605,13 @@ func TestCollisionLabelsCoverTheWholeFamily(t *testing.T) {
 			fields: []string{"a b", "a_b", "a b"},
 		},
 		{
-			name:   "colliding field without a metric value",
+			name:   "field without a metric value",
 			prefix: "replSetGetStatus",
 			doc: bson.M{"members": primitive.A{
 				bson.M{"name": "rs1", "a b": "text", "a_b": int64(2)},
 				bson.M{"name": "rs2", "a_b": int64(3)},
 			}},
 			family: "mongodb_rs_members_a_b",
-			fields: []string{"a_b", "a_b"},
 		},
 		{
 			name:   "collision in a document nested in one array entry only",
@@ -529,17 +644,56 @@ func TestCollisionLabelsCoverTheWholeFamily(t *testing.T) {
 	}
 }
 
-func TestIsUnambiguousKey(t *testing.T) {
+func TestKeysMayCollide(t *testing.T) {
 	t.Parallel()
 
-	for _, k := range []string{"plain", "a_b", "Tx0_queue_1"} {
-		assert.True(t, isUnambiguousKey(k), k)
+	for _, tc := range []struct {
+		name string
+		docs []bson.M
+		want bool
+	}{
+		{name: "distinct words", docs: []bson.M{{"bytes read into cache": 1, "bytes written from cache": 2}}},
+		{name: "same key in every member", docs: []bson.M{{"a b": 1}, {"a b": 2}}},
+		{name: "different case", docs: []bson.M{{"a b": 1, "A b": 2}}},
+		{name: "groups split differently", docs: []bson.M{{"ab c": 1, "a bc": 2}}},
+		{name: "whitespace", docs: []bson.M{{"  giant hdr": 1, "     giant hdr": 2}}, want: true},
+		{name: "underscore", docs: []bson.M{{"a b": 1, "a_b": 2}}, want: true},
+		{name: "underscore run", docs: []bson.M{{"a__b": 1, "a_b": 2}}, want: true},
+		{name: "trailing special character", docs: []bson.M{{"giant hdr": 1, "giant hdr#": 2}}, want: true},
+		{name: "across members", docs: []bson.M{{"a b": 1}, {"a-b": 2}}, want: true},
+		{name: "dot", docs: []bson.M{{"wiredTiger.x": 1}}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tc.want, keysMayCollide(tc.docs))
+		})
+	}
+}
+
+func FuzzKeysMayCollide(f *testing.F) {
+	for _, keys := range [][2]string{
+		{"a b", "a_b"},
+		{"  giant hdr", "     giant hdr"},
+		{"a__b", "a_b"},
+		{"giant hdr", "giant hdr#"},
+		{"_a", "a"},
+		{"a", "a__"},
+		{"wiredTiger.x", "wt_x"},
+		{"říká", "_k_"},
+	} {
+		f.Add(keys[0], keys[1])
 	}
 
-	// Everything prometheusize would rewrite has to be reported as ambiguous.
-	for _, k := range []string{"", "_", "a b", "a-b", "a__b", "_a", "a_", "Tx Queue#", "říká"} {
-		assert.False(t, isUnambiguousKey(k), k)
-	}
+	f.Fuzz(func(t *testing.T, k1, k2 string) {
+		if k1 == k2 || keysMayCollide([]bson.M{{k1: 1, k2: 2}}) {
+			return
+		}
+
+		for _, prefix := range []string{"", "serverStatus.", "systemMetrics.ethtool.eth0."} {
+			assert.NotEqual(t, prometheusize(prefix+k1), prometheusize(prefix+k2), prefix)
+		}
+	})
 }
 
 func TestAsMetricMapHandlesBSONM(t *testing.T) {

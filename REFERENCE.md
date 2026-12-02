@@ -51,3 +51,8 @@
 | fcv                | Collects Feature Compatibility Version metrics                                                                                                                                                                                                                                                                |
 | diagnosticdata     | Collects metrics from getDiagnosticData                                                                                                                                                                                                                                                                       |
 | replicasetstatus   | Collects metrics from replSetGetStatus                                                                                                                                                                                                                                                                        |
+
+## Colliding metric names
+Metric names are built from the field names MongoDB reports, with every character that is not a letter, a digit or `_` replaced by `_`. When several fields of one document end up with the same name, for example the ethtool counters `"     giant hdr"` and `"  giant hdr"`, all of them are exported under that name and the `metric_field` label holds the field each series comes from. A field under colliding fields lists all of them, each quoted: `"a"."x"`.
+
+The label is set only while the reply contains the collision. When MongoDB stops reporting one of the fields, the other one is exported without the label, as a new series.

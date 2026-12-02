@@ -34,8 +34,7 @@ import (
 const (
 	exporterPrefix = "mongodb_"
 
-	// collisionLabel carries the document field a metric was built from. It is set only when
-	// several fields of one document map to the same metric name, and it keeps them apart.
+	// collisionLabel holds the field a series comes from when several fields share its metric name.
 	collisionLabel = "metric_field"
 )
 
@@ -317,94 +316,127 @@ func makeMetrics(prefix string, m bson.M, labels map[string]string, compatibleMo
 }
 
 func makeMetricsWithHistograms(prefix string, m bson.M, labels map[string]string, compatibleMode, includeHistograms bool) []prometheus.Metric {
-	return makeFamilyMetrics(prefix, []familyMember{{doc: m, labels: labels}}, compatibleMode, includeHistograms)
+	return makeFamilyMetrics(prefix, []familyMember{{doc: m, labels: labels, path: prefix}}, compatibleMode, includeHistograms)
 }
 
-// familyMember is one of the documents whose fields are exported under the same metric names,
-// along with the labels that keep its series apart from the series of the other members.
+// familyMember is a document whose fields are exported under the metric names of its family.
 type familyMember struct {
 	doc    bson.M
 	labels map[string]string
-	// collisionPath lists the colliding fields on the way to doc; see collisionLabelValue.
+	// path is where doc is in the reply; below a colliding field it differs from the family path.
+	path string
+	// collisionPath lists the colliding fields on the way to doc.
 	collisionPath []string
 }
 
-// makeFamilyMetrics exports the fields of a family of documents sharing one prefix: the entries
-// of an array, the documents under fields exported as a label value and the documents under
-// colliding fields. The members are walked together, so that a collision found in one of them
-// labels the same field of all the others as well. A collision label given to a part of the
-// family only makes the registry reject the scrape just like the collision itself.
-func makeFamilyMetrics(prefix string, family []familyMember, compatibleMode, includeHistograms bool) []prometheus.Metric {
-	var res []prometheus.Metric
+// familyExport exports the documents of one family, which share metric names and so collision labels too.
+type familyExport struct {
+	prefix            string
+	colliding         map[exportKey]string
+	compatibleMode    bool
+	includeHistograms bool
+	metrics           []prometheus.Metric
+	nextFamilies      map[string][]familyMember
+}
 
-	if prefix != "" {
-		prefix += "."
+// makeFamilyMetrics exports the documents of the family at path, then the families found under them.
+func makeFamilyMetrics(path string, family []familyMember, compatibleMode, includeHistograms bool) []prometheus.Metric {
+	prefix := withDot(path)
+	e := familyExport{
+		prefix:            prefix,
+		colliding:         familyCollisions(prefix, family),
+		compatibleMode:    compatibleMode,
+		includeHistograms: includeHistograms,
 	}
 
-	colliding := familyCollisions(prefix, family)
-
-	// The documents found under one prefix make up the next family, which is walked once all of
-	// its members are known.
-	var nextFamilies map[string][]familyMember
-
 	for _, member := range family {
+		memberPrefix := prefix
+		if member.path != path {
+			memberPrefix = withDot(member.path)
+		}
+
 		for k, val := range member.doc {
-			// A field sharing its metric name with a sibling is exported under the name of the
-			// canonical field of the group, so that the whole group agrees on the name and on
-			// the help. The collision label carries the real field and keeps the series apart.
-			name, l, path := k, member.labels, member.collisionPath
-			if canonical, ok := colliding[k]; ok {
-				path = append(slices.Clone(member.collisionPath), k)
-				name, l = canonical, withLabel(member.labels, collisionLabel, collisionLabelValue(path))
-			}
-
-			nextPrefix := prefix + name
-			if !includeHistograms && isHistogramPath(nextPrefix) {
-				continue
-			}
-
-			if label, ok := keyNodesToLabels[prefix]; ok {
-				l = withLabel(l, label, k)
-				nextPrefix = prefix + label
-			}
-
-			switch v := val.(type) {
-			case bson.M, map[string]any:
-				doc, _ := asMetricMap(v)
-				nextFamilies = addFamilyMembers(nextFamilies, nextPrefix, familyMember{doc: doc, labels: l, collisionPath: path})
-			case primitive.A:
-				if isHistogramBucketSlice(nextPrefix, v) {
-					res = append(res, processHistogramSlice(nextPrefix, v, l, compatibleMode)...)
-
-					continue
-				}
-				nextFamilies = addFamilyMembers(nextFamilies, nextPrefix, arrayMembers(v, l, path)...)
-			case []any:
-				if isHistogramBucketSlice(nextPrefix, v) {
-					res = append(res, processHistogramSlice(nextPrefix, v, l, compatibleMode)...)
-				}
-			default:
-				res = appendMetricValue(res, prefix, name, v, l, compatibleMode)
-			}
+			e.exportField(member, memberPrefix, k, val)
 		}
 	}
 
-	for nextPrefix, members := range nextFamilies {
-		res = append(res, makeFamilyMetrics(nextPrefix, members, compatibleMode, includeHistograms)...)
+	res := e.metrics
+	for nextPath, members := range e.nextFamilies {
+		res = append(res, makeFamilyMetrics(nextPath, members, compatibleMode, includeHistograms)...)
 	}
 
 	return res
 }
 
-// familyCollisions maps the colliding fields of a family to the canonical field of their group.
-// Fields that are exported as a label value never become a part of the metric name, so they
-// cannot collide. Indexing them anyway would give the collision label to a part of the family
-// only, which the registry rejects as inconsistent label names.
-func familyCollisions(prefix string, family []familyMember) map[string]string {
-	if keyBecomesLabelValue(prefix) {
-		return nil
+// exportField exports the field k of member, or adds the documents under it to the next families.
+func (e *familyExport) exportField(member familyMember, memberPrefix, k string, val any) {
+	fieldPath := memberPrefix + k
+	if !e.includeHistograms && isHistogramPath(fieldPath) {
+		return
 	}
 
+	name, labels, collisionPath := e.exportedName(member, k, val)
+	nextPath := fieldPath
+	if name != k || memberPrefix != e.prefix {
+		nextPath = e.prefix + name
+	}
+
+	if label, ok := keyNodesToLabels[e.prefix]; ok {
+		labels = withLabel(labels, label, k)
+		nextPath = e.prefix + label
+		fieldPath = memberPrefix + label
+	}
+
+	switch v := val.(type) {
+	case bson.M, map[string]any:
+		doc, _ := asMetricMap(v)
+		e.addMembers(nextPath, familyMember{doc: doc, labels: labels, path: fieldPath, collisionPath: collisionPath})
+	case primitive.A:
+		if isHistogramBucketSlice(fieldPath, v) {
+			e.metrics = append(e.metrics, processHistogramSlice(nextPath, v, labels, e.compatibleMode)...)
+
+			return
+		}
+		e.addMembers(nextPath, arrayMembers(v, labels, fieldPath, collisionPath)...)
+	case []any:
+		if isHistogramBucketSlice(fieldPath, v) {
+			e.metrics = append(e.metrics, processHistogramSlice(nextPath, v, labels, e.compatibleMode)...)
+		}
+	default:
+		e.metrics = appendMetricValue(e.metrics, e.prefix, name, v, labels, e.compatibleMode)
+	}
+}
+
+// exportedName returns the field the metric names of k are built from, with its labels and collision path.
+func (e *familyExport) exportedName(member familyMember, k string, val any) (string, map[string]string, []string) {
+	if e.colliding == nil {
+		return k, member.labels, member.collisionPath
+	}
+
+	canonicalField, ok := e.colliding[exportKey{name: k, kind: exportedKind(e.prefix, val)}]
+	if !ok {
+		return k, member.labels, member.collisionPath
+	}
+
+	collisionPath := append(slices.Clone(member.collisionPath), k)
+
+	return canonicalField, withLabel(member.labels, collisionLabel, collisionLabelValue(collisionPath)), collisionPath
+}
+
+// addMembers adds members to the family at path.
+func (e *familyExport) addMembers(path string, members ...familyMember) {
+	if len(members) == 0 {
+		return
+	}
+
+	if e.nextFamilies == nil {
+		e.nextFamilies = make(map[string][]familyMember)
+	}
+	e.nextFamilies[path] = append(e.nextFamilies[path], members...)
+}
+
+// familyCollisions maps the colliding fields of a family to the canonical field of their group.
+func familyCollisions(prefix string, family []familyMember) map[exportKey]string {
 	docs := make([]bson.M, 0, len(family))
 	for _, member := range family {
 		docs = append(docs, member.doc)
@@ -413,118 +445,159 @@ func familyCollisions(prefix string, family []familyMember) map[string]string {
 	return collidingFields(prefix, docs...)
 }
 
-// addFamilyMembers adds members to the family exported under prefix.
-func addFamilyMembers(families map[string][]familyMember, prefix string, members ...familyMember) map[string][]familyMember {
-	if len(members) == 0 {
-		return families
-	}
+// fieldKind is what a field exports under its own name.
+type fieldKind int
 
-	if families == nil {
-		families = make(map[string][]familyMember)
-	}
-	families[prefix] = append(families[prefix], members...)
+const (
+	exportsNothing fieldKind = iota
+	exportsMetric
+	exportsSubtree
+)
 
-	return families
+// exportKey is a name together with what it exports, as only names of the same kind collide.
+type exportKey struct {
+	name string
+	kind fieldKind
 }
 
-// keyBecomesLabelValue reports whether the fields of a document under prefix are exported as the
-// value of a label instead of as a part of the metric name.
-func keyBecomesLabelValue(prefix string) bool {
+// exportedKind returns what a field holding val exports under its own name in a document under prefix.
+func exportedKind(prefix string, val any) fieldKind {
+	switch val.(type) {
+	case bson.M, map[string]any, primitive.A, []any:
+		if _, ok := keyNodesToLabels[prefix]; ok {
+			return exportsNothing
+		}
+
+		return exportsSubtree
+	}
+
 	if _, ok := nodeToPDMetrics[prefix]; ok {
-		return true
+		return exportsNothing
 	}
 
-	_, ok := keyNodesToLabels[prefix]
+	f, _ := asFloat64(val)
+	if f == nil {
+		return exportsNothing
+	}
 
-	return ok
+	return exportsMetric
 }
 
-// collidingFields maps every field of a document that does not end up with a unique metric name
-// to the canonical field of its group. MongoDB can report several fields whose names differ only
-// in characters that prometheusize collapses, for example the "giant hdr" counters that ethtool
-// exposes with a different amount of leading spaces. Exported as they are, they would be the very
-// same series and the registry would reject the whole scrape, so the group is exported under one
-// name and the collision label keeps its members apart. The name is built with prometheusize
-// itself, because anything less than the full mapping misses collisions: fields differing only in
-// a trailing special character or in a run of underscores share a name too. The canonical field is
-// the lowest one, because the BSON document order is lost when it is decoded into a map and the
-// name has to stay the same between scrapes. All documents of a family share the metric names,
-// so their fields are grouped together.
-func collidingFields(prefix string, docs ...bson.M) map[string]string {
-	if allKeysUnambiguous(docs) {
+// collidingFields maps each field of docs that shares its metric name with another field to the lowest field of the group.
+func collidingFields(prefix string, docs ...bson.M) map[exportKey]string {
+	if !keysMayCollide(docs) {
 		return nil
 	}
 
 	fieldsByMetricName := make(map[string][]string, len(docs[0]))
-	for _, m := range docs {
-		for k := range m {
+	for _, doc := range docs {
+		for k := range doc {
 			metricName := prometheusize(prefix + k)
-			// Documents of one family mostly have the same fields, each of them is grouped once.
 			if fields := fieldsByMetricName[metricName]; !slices.Contains(fields, k) {
 				fieldsByMetricName[metricName] = append(fields, k)
 			}
 		}
 	}
 
-	var canonical map[string]string
+	var canonical map[exportKey]string
 	for _, fields := range fieldsByMetricName {
-		if len(fields) == 1 {
-			continue
-		}
-
-		if canonical == nil {
-			canonical = make(map[string]string, len(fields))
-		}
-		first := slices.Min(fields)
-		for _, k := range fields {
-			canonical[k] = first
+		if len(fields) > 1 {
+			canonical = addCollisions(canonical, prefix, fields, docs)
 		}
 	}
 
 	return canonical
 }
 
-// allKeysUnambiguous reports whether every key of the documents already looks like the metric
-// name part it maps to. Such keys cannot collide with each other, because prometheusize leaves
-// their tail untouched, so two of them share a name only when they are the same field. Almost
-// everything MongoDB reports qualifies, so this keeps the collision check off the hot path.
-func allKeysUnambiguous(docs []bson.M) bool {
-	for _, m := range docs {
-		for k := range m {
-			if !isUnambiguousKey(k) {
-				return false
+// addCollisions maps the fields sharing one metric name that export the same kind to the lowest of them.
+func addCollisions(canonical map[exportKey]string, prefix string, fields []string, docs []bson.M) map[exportKey]string {
+	fieldsByKind := make(map[fieldKind][]string, len(fields))
+	for _, k := range fields {
+		for _, doc := range docs {
+			val, ok := doc[k]
+			if !ok {
+				continue
+			}
+
+			kind := exportedKind(prefix, val)
+			if kind != exportsNothing && !slices.Contains(fieldsByKind[kind], k) {
+				fieldsByKind[kind] = append(fieldsByKind[kind], k)
 			}
 		}
 	}
 
-	return true
+	for kind, kindFields := range fieldsByKind {
+		if len(kindFields) == 1 {
+			continue
+		}
+
+		if canonical == nil {
+			canonical = make(map[exportKey]string, len(kindFields))
+		}
+		canonicalField := slices.Min(kindFields)
+		for _, k := range kindFields {
+			canonical[exportKey{name: k, kind: kind}] = canonicalField
+		}
+	}
+
+	return canonical
 }
 
-// isUnambiguousKey reports whether k passes through prometheusize unchanged, that is whether it
-// is a non empty sequence of alphanumeric groups joined by single underscores. Anything else can
-// be mapped onto another key: special characters and underscore runs collapse into a single
-// underscore, and a leading or trailing underscore is dropped.
-func isUnambiguousKey(k string) bool {
-	previousIsUnderscore := true
+// keysMayCollide reports whether two keys of docs can share a metric name, which needs a dot or the same letter and digit groups.
+func keysMayCollide(docs []bson.M) bool {
+	keysByGroups := make(map[uint64]string, len(docs[0]))
+	for _, doc := range docs {
+		for k := range doc {
+			if strings.Contains(k, ".") {
+				return true
+			}
+
+			groups := alphanumericGroupsHash(k)
+			other, seen := keysByGroups[groups]
+			if seen && other != k {
+				return true
+			}
+			keysByGroups[groups] = k
+		}
+	}
+
+	return false
+}
+
+// alphanumericGroupsHash hashes the letter and digit groups of k, the part of a key that prometheusize keeps.
+func alphanumericGroupsHash(k string) uint64 {
+	const (
+		fnvOffset = 14695981039346656037
+		fnvPrime  = 1099511628211
+	)
+
+	h := uint64(fnvOffset)
+	started, separated := false, false
 	for i := range len(k) {
-		switch c := k[i]; {
-		case c == '_':
-			if previousIsUnderscore {
-				return false
-			}
-			previousIsUnderscore = true
-		case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
-			previousIsUnderscore = false
-		default:
-			return false
+		c := k[i]
+		if !isAlphanumeric(c) {
+			separated = started
+
+			continue
 		}
+
+		if separated {
+			h = (h ^ '_') * fnvPrime
+			separated = false
+		}
+		h = (h ^ uint64(c)) * fnvPrime
+		started = true
 	}
 
-	return !previousIsUnderscore
+	return h
 }
 
-// collisionLabelValue is the field itself for a single collision and each field quoted for nested ones, as a
-// dot-joined path would let a field name containing a dot read as another path.
+// isAlphanumeric reports whether c is an ASCII letter or digit.
+func isAlphanumeric(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+}
+
+// collisionLabelValue returns the colliding field, or each field of a nested collision quoted, as fields can contain dots.
 func collisionLabelValue(path []string) string {
 	if len(path) == 1 {
 		return path[0]
@@ -538,8 +611,7 @@ func collisionLabelValue(path []string) string {
 	return strings.Join(quoted, ".")
 }
 
-// withLabel returns a copy of labels with one more label set, so that the map a document shares
-// with its siblings is never modified in place.
+// withLabel returns a copy of labels with one more label set.
 func withLabel(labels map[string]string, name, value string) map[string]string {
 	extended := make(map[string]string, len(labels)+1)
 	maps.Copy(extended, labels)
@@ -548,10 +620,17 @@ func withLabel(labels map[string]string, name, value string) map[string]string {
 	return extended
 }
 
-// arrayMembers extracts maps from arrays, as members of the family exported under the prefix of
-// the array. Only some structures like replicasets have arrays of members and each member is
-// represented by a map[string]any.
-func arrayMembers(v []any, commonLabels map[string]string, collisionPath []string) []familyMember {
+// withDot returns path followed by the dot that joins it with its fields, or nothing for the root.
+func withDot(path string) string {
+	if path == "" {
+		return ""
+	}
+
+	return path + "."
+}
+
+// arrayMembers returns the documents of an array at path, such as replica set members, as members of its family.
+func arrayMembers(v []any, commonLabels map[string]string, path string, collisionPath []string) []familyMember {
 	members := make([]familyMember, 0, len(v))
 	labels := make(map[string]string)
 	maps.Copy(labels, commonLabels)
@@ -573,9 +652,7 @@ func arrayMembers(v []any, commonLabels map[string]string, collisionPath []strin
 			labels["member_idx"] = host
 		}
 
-		// The member is walked only once the whole family is known, so it keeps the labels as
-		// they are at its entry.
-		members = append(members, familyMember{doc: s, labels: maps.Clone(labels), collisionPath: collisionPath})
+		members = append(members, familyMember{doc: s, labels: maps.Clone(labels), path: path, collisionPath: collisionPath})
 	}
 
 	return members
@@ -595,7 +672,9 @@ func appendMetricValue(metrics []prometheus.Metric, prefix, name string, value a
 	}
 
 	rawMetrics := []*rawMetric{rm}
-	if renamedMetrics := metricRenameAndLabel(rm, specialConversions); renamedMetrics != nil {
+	// A conversion drops metric_field, which would merge the colliding series again.
+	_, collided := labels[collisionLabel]
+	if renamedMetrics := metricRenameAndLabel(rm, specialConversions); renamedMetrics != nil && !collided {
 		rawMetrics = renamedMetrics
 	}
 

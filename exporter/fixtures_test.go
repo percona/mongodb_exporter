@@ -25,15 +25,10 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 )
 
-// diagnosticData83FixturePath is a getDiagnosticData reply captured from the MongoDB 8.3.2
-// instance of https://github.com/percona/mongodb_exporter/issues/1285, trimmed to the
-// subtrees the tests below need.
+// diagnosticData83FixturePath is a getDiagnosticData reply of MongoDB 8.3.2, trimmed to the subtrees the tests need.
 const diagnosticData83FixturePath = "testdata/get_diagnostic_data_8.3.json"
 
-// loadDiagnosticData83Fixture reads the captured command reply. Extended JSON is used instead of
-// encoding/json because the driver decodes arrays into primitive.A while encoding/json
-// produces []any, which makeMetrics silently walks past. A fixture parsed the plain way
-// hides everything array shaped, histogram buckets included.
+// loadDiagnosticData83Fixture reads the fixture as extended JSON, which decodes arrays to primitive.A as the driver does.
 func loadDiagnosticData83Fixture(t *testing.T) bson.M {
 	t.Helper()
 
@@ -46,8 +41,7 @@ func loadDiagnosticData83Fixture(t *testing.T) bson.M {
 	return m
 }
 
-// gatherMetrics exports the metrics the way the registry does at scrape time, so duplicated
-// series and inconsistent descriptors fail the test instead of the scrape.
+// gatherMetrics gathers metrics through a pedantic registry and returns them by name.
 func gatherMetrics(t *testing.T, metrics []prometheus.Metric) map[string]*dto.MetricFamily {
 	t.Helper()
 
@@ -79,8 +73,7 @@ func labelValues(family *dto.MetricFamily, name string) []string {
 	return values
 }
 
-// valuesByLabel returns the value of every series of a metric family, keyed by the value the
-// given label has on that series.
+// valuesByLabel returns the value of every series of a metric family, keyed by its value of the given label.
 func valuesByLabel(family *dto.MetricFamily, name string) map[string]float64 {
 	values := make(map[string]float64, len(family.GetMetric()))
 	for _, metric := range family.GetMetric() {
