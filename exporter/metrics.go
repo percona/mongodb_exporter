@@ -542,9 +542,13 @@ func familyCollisions(prefix string, family []familyMember, includeHistograms bo
 
 // emittedName returns the name a field of kind is exported under, or for a document or an array the name its children share.
 func emittedName(prefix, k string, kind fieldKind) string {
-	if kind == exportsSubtree {
-		// prometheusize trims a trailing underscore only at the end of a name, so it takes a child to show the shared part.
+	// prometheusize trims a trailing underscore only at the end of a name, so it takes a child to show the shared part.
+	switch kind {
+	case exportsSubtree:
 		return prometheusize(prefix + k + ".x")
+	case exportsHistogram:
+		return prometheusize(prefix + k + ".count")
+	case exportsNothing, exportsMetric:
 	}
 
 	return prometheusize(prefix + k)

@@ -561,6 +561,14 @@ func TestOnlyCollidingHistogramsAreLabelled(t *testing.T) {
 			want:       map[string]float64{"a b": 1, "a_b": 2},
 		},
 		{
+			name:       "histograms differing in a trailing underscore run",
+			doc:        bson.M{"histograms": bson.M{"a": bucket(1), "a__": bucket(2)}},
+			histograms: true,
+			family:     "mongodb_sys_histograms_a_count",
+			help:       "systemMetrics.histograms.a.count",
+			want:       map[string]float64{"a": 1, "a__": 2},
+		},
+		{
 			name:       "histogram next to an empty array",
 			doc:        bson.M{"histogram": bucket(1), ".histogram": primitive.A{}},
 			histograms: true,
