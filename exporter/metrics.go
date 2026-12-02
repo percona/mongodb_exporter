@@ -332,7 +332,7 @@ type familyMember struct {
 // familyExport exports the documents of one family, which share metric names and so collision labels too.
 type familyExport struct {
 	prefix            string
-	colliding         map[exportKey]string
+	colliding         map[exportKey]collisionGroup
 	compatibleMode    bool
 	includeHistograms bool
 	metrics           []prometheus.Metric
@@ -375,16 +375,22 @@ func (e *familyExport) exportField(member familyMember, memberPrefix, k string, 
 		return
 	}
 
-	name, labels, collisionPath := e.exportedName(member, k, val)
+	name, collisionPath, collided := e.exportedName(member, k, val)
 	nextPath := fieldPath
 	if name != k || memberPrefix != e.prefix {
 		nextPath = e.prefix + name
 	}
 
+	labels := member.labels
 	if label, ok := keyNodesToLabels[e.prefix]; ok {
 		labels = withLabel(labels, label, k)
 		nextPath = e.prefix + label
 		fieldPath = memberPrefix + label
+	}
+
+	seriesLabels := labels
+	if collided {
+		seriesLabels = withLabel(labels, collisionLabel, collisionLabelValue(collisionPath))
 	}
 
 	switch v := val.(type) {
@@ -393,34 +399,37 @@ func (e *familyExport) exportField(member familyMember, memberPrefix, k string, 
 		e.addMembers(nextPath, familyMember{doc: doc, labels: labels, path: fieldPath, collisionPath: collisionPath})
 	case primitive.A:
 		if isHistogramBucketSlice(fieldPath, v) {
-			e.metrics = append(e.metrics, processHistogramSlice(nextPath, v, labels, e.compatibleMode)...)
+			e.metrics = append(e.metrics, processHistogramSlice(nextPath, v, seriesLabels, e.compatibleMode)...)
 
 			return
 		}
 		e.addMembers(nextPath, arrayMembers(v, labels, fieldPath, collisionPath)...)
 	case []any:
 		if isHistogramBucketSlice(fieldPath, v) {
-			e.metrics = append(e.metrics, processHistogramSlice(nextPath, v, labels, e.compatibleMode)...)
+			e.metrics = append(e.metrics, processHistogramSlice(nextPath, v, seriesLabels, e.compatibleMode)...)
 		}
 	default:
-		e.metrics = appendMetricValue(e.metrics, e.prefix, name, v, labels, e.compatibleMode)
+		e.metrics = appendMetricValue(e.metrics, e.prefix, name, v, seriesLabels, e.compatibleMode)
 	}
 }
 
-// exportedName returns the field the metric names of k are built from, with its labels and collision path.
-func (e *familyExport) exportedName(member familyMember, k string, val any) (string, map[string]string, []string) {
+// exportedName returns the field the names of k are built from, its collision path, and whether it collided.
+func (e *familyExport) exportedName(member familyMember, k string, val any) (string, []string, bool) {
 	if e.colliding == nil {
-		return k, member.labels, member.collisionPath
+		return k, member.collisionPath, false
 	}
 
-	canonicalField, ok := e.colliding[exportKey{name: k, kind: exportedKind(e.prefix, val)}]
+	group, ok := e.colliding[exportKey{name: k, kind: exportedKind(e.prefix, val)}]
 	if !ok {
-		return k, member.labels, member.collisionPath
+		return k, member.collisionPath, false
 	}
 
-	collisionPath := append(slices.Clone(member.collisionPath), k)
+	collisionPath := member.collisionPath
+	if group.fieldsDiffer {
+		collisionPath = append(slices.Clone(collisionPath), k)
+	}
 
-	return canonicalField, withLabel(member.labels, collisionLabel, collisionLabelValue(collisionPath)), collisionPath
+	return group.canonicalField, collisionPath, true
 }
 
 // addMembers adds members to the family at path.
@@ -433,16 +442,6 @@ func (e *familyExport) addMembers(path string, members ...familyMember) {
 		e.nextFamilies = make(map[string][]familyMember)
 	}
 	e.nextFamilies[path] = append(e.nextFamilies[path], members...)
-}
-
-// familyCollisions maps the colliding fields of a family to the canonical field of their group.
-func familyCollisions(prefix string, family []familyMember) map[exportKey]string {
-	docs := make([]bson.M, 0, len(family))
-	for _, member := range family {
-		docs = append(docs, member.doc)
-	}
-
-	return collidingFields(prefix, docs...)
 }
 
 // fieldKind is what a field exports under its own name.
@@ -483,71 +482,129 @@ func exportedKind(prefix string, val any) fieldKind {
 	return exportsMetric
 }
 
-// collidingFields maps each field of docs that shares its metric name with another field to the lowest field of the group.
-func collidingFields(prefix string, docs ...bson.M) map[exportKey]string {
-	if !keysMayCollide(docs) {
+// collisionGroup is a set of fields of one family that are exported under one name.
+type collisionGroup struct {
+	// canonicalField is the lowest field of the group, which the shared name is built from.
+	canonicalField string
+	// fieldsDiffer is set when the group holds several fields, not one field under documents that collided.
+	fieldsDiffer bool
+}
+
+// fieldSource is a field of the family members that share one collision path.
+type fieldSource struct {
+	pathID int
+	field  string
+}
+
+// familyCollisions maps each field of a family whose name another source shares to the group of that name.
+func familyCollisions(prefix string, family []familyMember) map[exportKey]collisionGroup {
+	if !mayCollide(family) {
 		return nil
 	}
 
-	fieldsByMetricName := make(map[string][]string, len(docs[0]))
-	for _, doc := range docs {
-		for k := range doc {
-			metricName := prometheusize(prefix + k)
-			if fields := fieldsByMetricName[metricName]; !slices.Contains(fields, k) {
-				fieldsByMetricName[metricName] = append(fields, k)
+	pathIDs := collisionPathIDs(family)
+	sourcesByName := make(map[exportKey][]fieldSource, len(family[0].doc))
+	for i, member := range family {
+		for k, val := range member.doc {
+			name := emittedName(prefix, k, val)
+			source := fieldSource{pathID: pathIDs[i], field: k}
+			if sources := sourcesByName[name]; !slices.Contains(sources, source) {
+				sourcesByName[name] = append(sources, source)
 			}
 		}
 	}
 
-	var canonical map[exportKey]string
-	for _, fields := range fieldsByMetricName {
-		if len(fields) > 1 {
-			canonical = addCollisions(canonical, prefix, fields, docs)
+	var groups map[exportKey]collisionGroup
+	for name, sources := range sourcesByName {
+		if len(sources) > 1 {
+			groups = addCollisions(groups, name.kind, exportingSources(prefix, name.kind, sources, family, pathIDs))
 		}
 	}
 
-	return canonical
+	return groups
 }
 
-// addCollisions maps the fields sharing one metric name that export the same kind to the lowest of them.
-func addCollisions(canonical map[exportKey]string, prefix string, fields []string, docs []bson.M) map[exportKey]string {
-	fieldsByKind := make(map[fieldKind][]string, len(fields))
-	for _, k := range fields {
-		for _, doc := range docs {
-			val, ok := doc[k]
-			if !ok {
-				continue
-			}
-
-			kind := exportedKind(prefix, val)
-			if kind != exportsNothing && !slices.Contains(fieldsByKind[kind], k) {
-				fieldsByKind[kind] = append(fieldsByKind[kind], k)
-			}
-		}
+// emittedName returns the name a field is exported under, or for a document or array the name its children share.
+func emittedName(prefix, k string, val any) exportKey {
+	switch val.(type) {
+	case bson.M, map[string]any, primitive.A, []any:
+		// prometheusize trims a trailing underscore only at the end of a name, so it takes a child to show the shared part.
+		return exportKey{name: prometheusize(prefix + k + ".x"), kind: exportsSubtree}
 	}
 
-	for kind, kindFields := range fieldsByKind {
-		if len(kindFields) == 1 {
-			continue
-		}
-
-		if canonical == nil {
-			canonical = make(map[exportKey]string, len(kindFields))
-		}
-		canonicalField := slices.Min(kindFields)
-		for _, k := range kindFields {
-			canonical[exportKey{name: k, kind: kind}] = canonicalField
-		}
-	}
-
-	return canonical
+	return exportKey{name: prometheusize(prefix + k), kind: exportsMetric}
 }
 
-// keysMayCollide reports whether two keys of docs can share a metric name, which needs a dot or the same letter and digit groups.
-func keysMayCollide(docs []bson.M) bool {
-	keysByGroups := make(map[uint64]string, len(docs[0]))
-	for _, doc := range docs {
-		for k := range doc {
+// exportingSources returns the sources whose field exports kind in a member with their collision path.
+func exportingSources(prefix string, kind fieldKind, sources []fieldSource, family []familyMember, pathIDs []int) []fieldSource {
+	var exporting []fieldSource
+	for _, source := range sources {
+		for i, member := range family {
+			val, ok := member.doc[source.field]
+			if ok && pathIDs[i] == source.pathID && exportedKind(prefix, val) == kind {
+				exporting = append(exporting, source)
+
+				break
+			}
+		}
+	}
+
+	return exporting
+}
+
+// addCollisions adds the fields of sources, which share one name of kind, to groups when they collide.
+func addCollisions(groups map[exportKey]collisionGroup, kind fieldKind, sources []fieldSource) map[exportKey]collisionGroup {
+	var fields []string
+	for _, source := range sources {
+		if !slices.Contains(fields, source.field) {
+			fields = append(fields, source.field)
+		}
+	}
+
+	// One field under documents that collided is walked as one family already; only its children can collide.
+	if len(sources) < 2 || kind == exportsSubtree && len(fields) < 2 {
+		return groups
+	}
+
+	if groups == nil {
+		groups = make(map[exportKey]collisionGroup, len(fields))
+	}
+	group := collisionGroup{canonicalField: slices.Min(fields), fieldsDiffer: len(fields) > 1}
+	for _, field := range fields {
+		groups[exportKey{name: field, kind: kind}] = group
+	}
+
+	return groups
+}
+
+// mayCollide reports whether two fields of a family can share a name: under documents that collided, or by their keys.
+func mayCollide(family []familyMember) bool {
+	for _, member := range family[1:] {
+		if !slices.Equal(member.collisionPath, family[0].collisionPath) {
+			return true
+		}
+	}
+
+	return keysMayCollide(family)
+}
+
+// collisionPathIDs numbers the members of a family by their collision path.
+func collisionPathIDs(family []familyMember) []int {
+	ids := make([]int, len(family))
+	for i, member := range family {
+		ids[i] = slices.IndexFunc(family[:i+1], func(other familyMember) bool {
+			return slices.Equal(other.collisionPath, member.collisionPath)
+		})
+	}
+
+	return ids
+}
+
+// keysMayCollide reports whether two keys of a family can share a metric name, which needs a dot or the same letter and digit groups.
+func keysMayCollide(family []familyMember) bool {
+	keysByGroups := make(map[uint64]string, len(family[0].doc))
+	for _, member := range family {
+		for k := range member.doc {
 			if strings.Contains(k, ".") {
 				return true
 			}

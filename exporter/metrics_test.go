@@ -389,69 +389,119 @@ func TestDiagnosticData83Gathers(t *testing.T) {
 	}
 }
 
-// collisionGroup returns what collidingFields maps a group of fields exporting kind to.
-func collisionGroup(kind fieldKind, canonical string, fields ...string) map[exportKey]string {
-	group := map[exportKey]string{{name: canonical, kind: kind}: canonical}
-	for _, field := range fields {
-		group[exportKey{name: field, kind: kind}] = canonical
+// familyOf returns docs as the members of one family.
+func familyOf(docs ...bson.M) []familyMember {
+	family := make([]familyMember, 0, len(docs))
+	for _, doc := range docs {
+		family = append(family, familyMember{doc: doc})
 	}
 
-	return group
+	return family
 }
 
-func TestCollidingFields(t *testing.T) {
+// groupOf returns what familyCollisions maps the canonical field and the other fields of a group of kind to.
+func groupOf(kind fieldKind, canonical string, fields ...string) map[exportKey]collisionGroup {
+	group := collisionGroup{canonicalField: canonical, fieldsDiffer: len(fields) > 0}
+	want := map[exportKey]collisionGroup{{name: canonical, kind: kind}: group}
+	for _, field := range fields {
+		want[exportKey{name: field, kind: kind}] = group
+	}
+
+	return want
+}
+
+func TestFamilyCollisions(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name   string
 		prefix string
-		doc    bson.M
-		want   map[exportKey]string
+		family []familyMember
+		want   map[exportKey]collisionGroup
 	}{
-		{name: "distinct fields", prefix: "systemMetrics.", doc: bson.M{"a b": int64(1), "c d": int64(2), "a_c": int64(3)}},
+		{name: "distinct fields", prefix: "systemMetrics.", family: familyOf(bson.M{"a b": int64(1), "c d": int64(2), "a_c": int64(3)})},
 		{
 			name:   "whitespace",
 			prefix: "systemMetrics.",
-			doc:    bson.M{"a b": int64(1), "a_b": int64(2), "other": int64(3)},
-			want:   collisionGroup(exportsMetric, "a b", "a_b"),
+			family: familyOf(bson.M{"a b": int64(1), "a_b": int64(2), "other": int64(3)}),
+			want:   groupOf(exportsMetric, "a b", "a_b"),
 		},
 		{
 			name:   "trailing special character",
 			prefix: "systemMetrics.ethtool.ens192.",
-			doc:    bson.M{"giant hdr": int64(1), "giant hdr#": int64(2)},
-			want:   collisionGroup(exportsMetric, "giant hdr", "giant hdr#"),
+			family: familyOf(bson.M{"giant hdr": int64(1), "giant hdr#": int64(2)}),
+			want:   groupOf(exportsMetric, "giant hdr", "giant hdr#"),
 		},
+		{name: "underscore run", prefix: "systemMetrics.", family: familyOf(bson.M{"a__b": int64(1), "a_b": int64(2)}), want: groupOf(exportsMetric, "a__b", "a_b")},
+		{name: "documents and arrays", prefix: "systemMetrics.", family: familyOf(bson.M{"a b": bson.M{}, "a_b": primitive.A{}}), want: groupOf(exportsSubtree, "a b", "a_b")},
+		{name: "documents whose children share names", prefix: "systemMetrics.", family: familyOf(bson.M{"a": bson.M{}, "a__": bson.M{}}), want: groupOf(exportsSubtree, "a", "a__")},
 		{
-			name:   "underscore run",
-			prefix: "systemMetrics.",
-			doc:    bson.M{"a__b": int64(1), "a_b": int64(2)},
-			want:   collisionGroup(exportsMetric, "a__b", "a_b"),
+			name:   "one field under documents that collided",
+			prefix: "systemMetrics.a b.",
+			family: []familyMember{{doc: bson.M{"x": int64(1)}, collisionPath: []string{"a b"}}, {doc: bson.M{"x": int64(2)}, collisionPath: []string{"a_b"}}},
+			want:   groupOf(exportsMetric, "x"),
 		},
-		{
-			name:   "documents and arrays",
-			prefix: "systemMetrics.",
-			doc:    bson.M{"a b": bson.M{}, "a_b": primitive.A{}},
-			want:   collisionGroup(exportsSubtree, "a b", "a_b"),
-		},
-		{name: "document and metric", prefix: "systemMetrics.", doc: bson.M{"a b": bson.M{"x": int64(1)}, "a_b": int64(2)}},
-		{name: "text and metric", prefix: "systemMetrics.", doc: bson.M{"a b": "text", "a_b": int64(2)}},
-		{name: "metrics exported as a label value", prefix: "systemMetrics.disks.", doc: bson.M{"a b": int64(1), "a_b": int64(2)}},
+		{name: "document and metric", prefix: "systemMetrics.", family: familyOf(bson.M{"a b": bson.M{"x": int64(1)}, "a_b": int64(2)})},
+		{name: "text and metric", prefix: "systemMetrics.", family: familyOf(bson.M{"a b": "text", "a_b": int64(2)})},
+		{name: "metrics exported as a label value", prefix: "systemMetrics.disks.", family: familyOf(bson.M{"a b": int64(1), "a_b": int64(2)})},
 		{
 			name:   "documents next to metrics exported as a label value",
 			prefix: "systemMetrics.disks.",
-			doc:    bson.M{"dm-0": bson.M{}, "dm_0": bson.M{}},
-			want:   collisionGroup(exportsSubtree, "dm-0", "dm_0"),
+			family: familyOf(bson.M{"dm-0": bson.M{}, "dm_0": bson.M{}}),
+			want:   groupOf(exportsSubtree, "dm-0", "dm_0"),
+		},
+		{name: "documents exported as a label value", prefix: "collstats.storageStats.indexDetails.", family: familyOf(bson.M{"a.b_1": bson.M{}, "a_b_1": bson.M{}})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tc.want, familyCollisions(tc.prefix, tc.family))
+		})
+	}
+}
+
+func TestOnlyCollidingSeriesAreLabelled(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		doc    bson.M
+		family string
+		want   map[string]float64
+	}{
+		{
+			name:   "documents without a child in common",
+			doc:    bson.M{"a b": bson.M{"x": int64(1)}, "a_b": bson.M{"y": int64(2)}},
+			family: "mongodb_sys_a_b_y",
 		},
 		{
-			name:   "documents exported as a label value",
-			prefix: "collstats.storageStats.indexDetails.",
-			doc:    bson.M{"a.b_1": bson.M{}, "a_b_1": bson.M{}},
+			name:   "array without documents",
+			doc:    bson.M{"a b": primitive.A{int64(1)}, "a_b": bson.M{"x": int64(2)}},
+			family: "mongodb_sys_a_b_x",
+		},
+		{
+			name:   "skipped histogram",
+			doc:    bson.M{"histogram": primitive.A{bson.M{"lowerBound": int64(0), "count": int64(1)}}, "histogram#": bson.M{"x": int64(7)}},
+			family: "mongodb_sys_histogram_x",
+		},
+		{
+			name:   "documents differing in a trailing underscore run",
+			doc:    bson.M{"a": bson.M{"x": int64(1)}, "a__": bson.M{"x": int64(2)}},
+			family: "mongodb_sys_a_x",
+			want:   map[string]float64{"a": 1, "a__": 2},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Equal(t, tc.want, collidingFields(tc.prefix, tc.doc))
+			family, ok := gatherMetrics(t, makeMetrics("systemMetrics", tc.doc, nil, false))[tc.family]
+			require.True(t, ok)
+			if tc.want == nil {
+				assert.Empty(t, labelValues(family, collisionLabel))
+
+				return
+			}
+			assert.Equal(t, tc.want, valuesByLabel(family, collisionLabel))
 		})
 	}
 }
@@ -666,7 +716,7 @@ func TestKeysMayCollide(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Equal(t, tc.want, keysMayCollide(tc.docs))
+			assert.Equal(t, tc.want, keysMayCollide(familyOf(tc.docs...)))
 		})
 	}
 }
@@ -686,7 +736,7 @@ func FuzzKeysMayCollide(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, k1, k2 string) {
-		if k1 == k2 || keysMayCollide([]bson.M{{k1: 1, k2: 2}}) {
+		if k1 == k2 || keysMayCollide(familyOf(bson.M{k1: 1, k2: 2})) {
 			return
 		}
 
