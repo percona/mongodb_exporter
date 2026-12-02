@@ -388,8 +388,12 @@ func (e *familyExport) exportField(member familyMember, memberPrefix, k string, 
 		fieldPath = memberPrefix + label
 	}
 
+	seriesPrefix := memberPrefix
+	seriesPath := fieldPath
 	seriesLabels := labels
 	if collided {
+		seriesPrefix = e.prefix
+		seriesPath = nextPath
 		seriesLabels = withLabel(labels, collisionLabel, collisionLabelValue(collisionPath))
 	}
 
@@ -399,17 +403,17 @@ func (e *familyExport) exportField(member familyMember, memberPrefix, k string, 
 		e.addMembers(nextPath, familyMember{doc: doc, labels: labels, path: fieldPath, collisionPath: collisionPath})
 	case primitive.A:
 		if isHistogramBucketSlice(fieldPath, v) {
-			e.metrics = append(e.metrics, processHistogramSlice(nextPath, v, seriesLabels, e.compatibleMode)...)
+			e.metrics = append(e.metrics, processHistogramSlice(seriesPath, v, seriesLabels, e.compatibleMode)...)
 
 			return
 		}
 		e.addMembers(nextPath, arrayMembers(v, labels, fieldPath, collisionPath)...)
 	case []any:
 		if isHistogramBucketSlice(fieldPath, v) {
-			e.metrics = append(e.metrics, processHistogramSlice(nextPath, v, seriesLabels, e.compatibleMode)...)
+			e.metrics = append(e.metrics, processHistogramSlice(seriesPath, v, seriesLabels, e.compatibleMode)...)
 		}
 	default:
-		e.metrics = appendMetricValue(e.metrics, e.prefix, name, v, seriesLabels, e.compatibleMode)
+		e.metrics = appendMetricValue(e.metrics, seriesPrefix, name, v, seriesLabels, e.compatibleMode)
 	}
 }
 
@@ -419,7 +423,7 @@ func (e *familyExport) exportedName(member familyMember, k string, val any) (str
 		return k, member.collisionPath, false
 	}
 
-	group, ok := e.colliding[exportKey{name: k, kind: exportedKind(e.prefix, val)}]
+	group, ok := e.colliding[exportKey{name: k, kind: exportedKind(val)}]
 	if !ok {
 		return k, member.collisionPath, false
 	}
@@ -459,19 +463,10 @@ type exportKey struct {
 	kind fieldKind
 }
 
-// exportedKind returns what a field holding val exports under its own name in a document under prefix.
-func exportedKind(prefix string, val any) fieldKind {
-	switch val.(type) {
-	case bson.M, map[string]any, primitive.A, []any:
-		if _, ok := keyNodesToLabels[prefix]; ok {
-			return exportsNothing
-		}
-
+// exportedKind returns what a field holding val exports under its own name.
+func exportedKind(val any) fieldKind {
+	if isSubtree(val) {
 		return exportsSubtree
-	}
-
-	if _, ok := nodeToPDMetrics[prefix]; ok {
-		return exportsNothing
 	}
 
 	f, _ := asFloat64(val)
@@ -498,14 +493,20 @@ type fieldSource struct {
 
 // familyCollisions maps each field of a family whose name another source shares to the group of that name.
 func familyCollisions(prefix string, family []familyMember) map[exportKey]collisionGroup {
-	if !mayCollide(family) {
+	_, keysAreLabelValues := keyNodesToLabels[prefix]
+	if keysAreLabelValues || !mayCollide(family) {
 		return nil
 	}
 
+	_, valueKeysAreLabelValues := nodeToPDMetrics[prefix]
 	pathIDs := collisionPathIDs(family)
 	sourcesByName := make(map[exportKey][]fieldSource, len(family[0].doc))
 	for i, member := range family {
 		for k, val := range member.doc {
+			if valueKeysAreLabelValues && !isSubtree(val) {
+				continue
+			}
+
 			name := emittedName(prefix, k, val)
 			source := fieldSource{pathID: pathIDs[i], field: k}
 			if sources := sourcesByName[name]; !slices.Contains(sources, source) {
@@ -517,7 +518,7 @@ func familyCollisions(prefix string, family []familyMember) map[exportKey]collis
 	var groups map[exportKey]collisionGroup
 	for name, sources := range sourcesByName {
 		if len(sources) > 1 {
-			groups = addCollisions(groups, name.kind, exportingSources(prefix, name.kind, sources, family, pathIDs))
+			groups = addCollisions(groups, name.kind, exportingSources(name.kind, sources, family, pathIDs))
 		}
 	}
 
@@ -526,8 +527,7 @@ func familyCollisions(prefix string, family []familyMember) map[exportKey]collis
 
 // emittedName returns the name a field is exported under, or for a document or array the name its children share.
 func emittedName(prefix, k string, val any) exportKey {
-	switch val.(type) {
-	case bson.M, map[string]any, primitive.A, []any:
+	if isSubtree(val) {
 		// prometheusize trims a trailing underscore only at the end of a name, so it takes a child to show the shared part.
 		return exportKey{name: prometheusize(prefix + k + ".x"), kind: exportsSubtree}
 	}
@@ -535,13 +535,23 @@ func emittedName(prefix, k string, val any) exportKey {
 	return exportKey{name: prometheusize(prefix + k), kind: exportsMetric}
 }
 
+// isSubtree reports whether val is a document or an array, whose content is exported under names of its own.
+func isSubtree(val any) bool {
+	switch val.(type) {
+	case bson.M, map[string]any, primitive.A, []any:
+		return true
+	default:
+		return false
+	}
+}
+
 // exportingSources returns the sources whose field exports kind in a member with their collision path.
-func exportingSources(prefix string, kind fieldKind, sources []fieldSource, family []familyMember, pathIDs []int) []fieldSource {
+func exportingSources(kind fieldKind, sources []fieldSource, family []familyMember, pathIDs []int) []fieldSource {
 	var exporting []fieldSource
 	for _, source := range sources {
 		for i, member := range family {
 			val, ok := member.doc[source.field]
-			if ok && pathIDs[i] == source.pathID && exportedKind(prefix, val) == kind {
+			if ok && pathIDs[i] == source.pathID && exportedKind(val) == kind {
 				exporting = append(exporting, source)
 
 				break
@@ -729,7 +739,7 @@ func appendMetricValue(metrics []prometheus.Metric, prefix, name string, value a
 	}
 
 	rawMetrics := []*rawMetric{rm}
-	// A conversion drops metric_field, which would merge the colliding series again.
+	// Conversions drop metric_field, which would merge the colliding series again.
 	_, collided := labels[collisionLabel]
 	if renamedMetrics := metricRenameAndLabel(rm, specialConversions); renamedMetrics != nil && !collided {
 		rawMetrics = renamedMetrics
@@ -744,7 +754,7 @@ func appendMetricValue(metrics []prometheus.Metric, prefix, name string, value a
 		}
 
 		metrics = append(metrics, metric)
-		if compatibleMode {
+		if compatibleMode && !collided {
 			metrics = appendCompatibleMetric(metrics, rawMetric)
 		}
 	}

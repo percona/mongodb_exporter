@@ -309,14 +309,16 @@ func TestHistogramMetricsAreSkippedByDefault(t *testing.T) {
 func TestKeysCollidingAfterSanitizationStayDistinct(t *testing.T) {
 	t.Parallel()
 
+	labels := map[string]string{"cl_role": "shardsvr"}
 	metricsByName := gatherMetrics(t, makeMetrics("systemMetrics.ethtool", bson.M{
 		"ens192": bson.M{
 			"     giant hdr": int64(11),
 			"  giant hdr":    int64(22),
 			"tx queue":       int64(33),
 		},
-	}, nil, false))
+	}, labels, false))
 
+	assert.Equal(t, map[string]string{"cl_role": "shardsvr"}, labels)
 	assert.Contains(t, metricsByName, "mongodb_sys_ethtool_ens192_tx_queue")
 
 	collided, ok := metricsByName["mongodb_sys_ethtool_ens192_giant_hdr"]
@@ -467,28 +469,40 @@ func TestOnlyCollidingSeriesAreLabelled(t *testing.T) {
 		name   string
 		doc    bson.M
 		family string
+		help   string
 		want   map[string]float64
 	}{
 		{
 			name:   "documents without a child in common",
 			doc:    bson.M{"a b": bson.M{"x": int64(1)}, "a_b": bson.M{"y": int64(2)}},
 			family: "mongodb_sys_a_b_y",
+			help:   "systemMetrics.a_b.y",
 		},
 		{
 			name:   "array without documents",
 			doc:    bson.M{"a b": primitive.A{int64(1)}, "a_b": bson.M{"x": int64(2)}},
 			family: "mongodb_sys_a_b_x",
+			help:   "systemMetrics.a_b.x",
 		},
 		{
 			name:   "skipped histogram",
 			doc:    bson.M{"histogram": primitive.A{bson.M{"lowerBound": int64(0), "count": int64(1)}}, "histogram#": bson.M{"x": int64(7)}},
 			family: "mongodb_sys_histogram_x",
+			help:   "systemMetrics.histogram#.x",
 		},
 		{
 			name:   "documents differing in a trailing underscore run",
 			doc:    bson.M{"a": bson.M{"x": int64(1)}, "a__": bson.M{"x": int64(2)}},
 			family: "mongodb_sys_a_x",
+			help:   "systemMetrics.a.x",
 			want:   map[string]float64{"a": 1, "a__": 2},
+		},
+		{
+			name:   "documents two levels below colliding fields",
+			doc:    bson.M{"a b": bson.M{"x": bson.M{"y": int64(1)}}, "a_b": bson.M{"x": bson.M{"y": int64(2)}}},
+			family: "mongodb_sys_a_b_x_y",
+			help:   "systemMetrics.a b.x.y",
+			want:   map[string]float64{"a b": 1, "a_b": 2},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -496,6 +510,7 @@ func TestOnlyCollidingSeriesAreLabelled(t *testing.T) {
 
 			family, ok := gatherMetrics(t, makeMetrics("systemMetrics", tc.doc, nil, false))[tc.family]
 			require.True(t, ok)
+			assert.Equal(t, tc.help, family.GetHelp())
 			if tc.want == nil {
 				assert.Empty(t, labelValues(family, collisionLabel))
 
@@ -511,16 +526,19 @@ func TestFieldsExportedAsLabelValuesAreNotIndexed(t *testing.T) {
 
 	metrics := makeMetrics("collstats.storageStats", bson.M{
 		"indexSizes": bson.M{
-			"a.b_1": int64(11),
-			"a_b_1": int64(22),
-			"c_1":   int64(33),
+			"sized.field_1": int64(11),
+			"sized_field_1": int64(22),
+			"c_1":           int64(33),
 		},
 	}, nil, false)
 
 	sizes, ok := gatherMetrics(t, metrics)["mongodb_collstats_storageStats_indexSizes"]
 	require.True(t, ok)
-	assert.ElementsMatch(t, []string{"a.b_1", "a_b_1", "c_1"}, labelValues(sizes, "index_name"))
+	assert.ElementsMatch(t, []string{"sized.field_1", "sized_field_1", "c_1"}, labelValues(sizes, "index_name"))
 	assert.Empty(t, labelValues(sizes, collisionLabel))
+
+	_, cached := prometheusizeCache.Load("collstats.storageStats.indexSizes.sized.field_1")
+	assert.False(t, cached, "index names never become a metric name")
 }
 
 func TestCollidingDocumentsNextToLabelValues(t *testing.T) {
@@ -570,25 +588,25 @@ func TestFieldsOfDifferentKindsDoNotCollide(t *testing.T) {
 func TestHistogramChecksUseTheRealField(t *testing.T) {
 	t.Parallel()
 
-	doc := bson.M{
-		"#histograms": bson.M{"x": int64(1)},
-		"histograms": bson.M{"micros": primitive.A{
-			bson.M{"lowerBound": int64(0), "count": int64(1)},
-			bson.M{"lowerBound": int64(1024), "count": int64(2)},
-		}},
+	buckets := []any{
+		bson.M{"lowerBound": int64(0), "count": int64(1)},
+		bson.M{"lowerBound": int64(1024), "count": int64(2)},
 	}
 
 	for _, tc := range []struct {
 		name              string
+		micros            any
 		includeHistograms bool
 		buckets           int
 	}{
-		{name: "without histograms"},
-		{name: "with histograms", includeHistograms: true, buckets: 2},
+		{name: "without histograms", micros: primitive.A(buckets)},
+		{name: "with histograms", micros: primitive.A(buckets), includeHistograms: true, buckets: 2},
+		{name: "plain array with histograms", micros: buckets, includeHistograms: true, buckets: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			doc := bson.M{"#histograms": bson.M{"x": int64(1)}, "histograms": bson.M{"micros": tc.micros}}
 			metricsByName := gatherMetrics(t, makeMetricsWithHistograms("serverStatus.metrics.query.cbr",
 				doc, nil, false, tc.includeHistograms))
 
@@ -614,6 +632,22 @@ func TestCollidingFieldsSkipTheSpecialConversions(t *testing.T) {
 	converted, ok := metricsByName["mongodb_ss_opLatencies_ops"]
 	require.True(t, ok)
 	assert.Equal(t, map[string]float64{"writes": 3}, valuesByLabel(converted, "op_type"))
+}
+
+func TestCollidingFieldsSkipTheCompatibleConversions(t *testing.T) {
+	t.Parallel()
+
+	metricsByName := gatherMetrics(t, makeMetrics("serverStatus.wiredTiger", bson.M{
+		"cache": bson.M{"bytes read into cache": int64(1), "bytes read into cache#": int64(2), "bytes written from cache": int64(3)},
+	}, nil, true))
+
+	collided, ok := metricsByName["mongodb_ss_wt_cache_bytes_read_into_cache"]
+	require.True(t, ok)
+	assert.Equal(t, map[string]float64{"bytes read into cache": 1, "bytes read into cache#": 2}, valuesByLabel(collided, collisionLabel))
+
+	converted, ok := metricsByName["mongodb_mongod_wiredtiger_cache_bytes_total"]
+	require.True(t, ok)
+	assert.Equal(t, []string{"written"}, labelValues(converted, "type"))
 }
 
 func TestNestedCollisionsStayDistinct(t *testing.T) {
