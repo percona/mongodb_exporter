@@ -344,7 +344,7 @@ func makeFamilyMetrics(path string, family []familyMember, compatibleMode, inclu
 	prefix := withDot(path)
 	e := familyExport{
 		prefix:            prefix,
-		colliding:         familyCollisions(prefix, family),
+		colliding:         familyCollisions(prefix, family, includeHistograms),
 		compatibleMode:    compatibleMode,
 		includeHistograms: includeHistograms,
 	}
@@ -375,7 +375,7 @@ func (e *familyExport) exportField(member familyMember, memberPrefix, k string, 
 		return
 	}
 
-	name, collisionPath, collided := e.exportedName(member, k, val)
+	name, collisionPath, collided := e.exportedName(member, k, fieldPath, val)
 	nextPath := fieldPath
 	if name != k || memberPrefix != e.prefix {
 		nextPath = e.prefix + name
@@ -418,12 +418,12 @@ func (e *familyExport) exportField(member familyMember, memberPrefix, k string, 
 }
 
 // exportedName returns the field the names of k are built from, its collision path, and whether it collided.
-func (e *familyExport) exportedName(member familyMember, k string, val any) (string, []string, bool) {
+func (e *familyExport) exportedName(member familyMember, k, fieldPath string, val any) (string, []string, bool) {
 	if e.colliding == nil {
 		return k, member.collisionPath, false
 	}
 
-	group, ok := e.colliding[exportKey{name: k, kind: exportedKind(val)}]
+	group, ok := e.colliding[exportKey{name: k, kind: kindOf(fieldPath, val, e.includeHistograms)}]
 	if !ok {
 		return k, member.collisionPath, false
 	}
@@ -455,6 +455,7 @@ const (
 	exportsNothing fieldKind = iota
 	exportsMetric
 	exportsSubtree
+	exportsHistogram
 )
 
 // exportKey is a name together with what it exports, as only names of the same kind collide.
@@ -463,18 +464,30 @@ type exportKey struct {
 	kind fieldKind
 }
 
-// exportedKind returns what a field holding val exports under its own name.
-func exportedKind(val any) fieldKind {
-	if isSubtree(val) {
-		return exportsSubtree
-	}
-
-	f, _ := asFloat64(val)
-	if f == nil {
+// kindOf returns what the field at fieldPath holding val exports under its own name, counting every scalar as a metric.
+func kindOf(fieldPath string, val any, includeHistograms bool) fieldKind {
+	if !includeHistograms && isHistogramPath(fieldPath) {
 		return exportsNothing
 	}
 
-	return exportsMetric
+	switch v := val.(type) {
+	case bson.M, map[string]any:
+		return exportsSubtree
+	case primitive.A:
+		if isHistogramBucketSlice(fieldPath, v) {
+			return exportsHistogram
+		}
+
+		return exportsSubtree
+	case []any:
+		if isHistogramBucketSlice(fieldPath, v) {
+			return exportsHistogram
+		}
+
+		return exportsNothing
+	default:
+		return exportsMetric
+	}
 }
 
 // collisionGroup is a set of fields of one family that are exported under one name.
@@ -492,7 +505,7 @@ type fieldSource struct {
 }
 
 // familyCollisions maps each field of a family whose name another source shares to the group of that name.
-func familyCollisions(prefix string, family []familyMember) map[exportKey]collisionGroup {
+func familyCollisions(prefix string, family []familyMember, includeHistograms bool) map[exportKey]collisionGroup {
 	_, keysAreLabelValues := keyNodesToLabels[prefix]
 	if keysAreLabelValues || !mayCollide(family) {
 		return nil
@@ -502,12 +515,14 @@ func familyCollisions(prefix string, family []familyMember) map[exportKey]collis
 	pathIDs := collisionPathIDs(family)
 	sourcesByName := make(map[exportKey][]fieldSource, len(family[0].doc))
 	for i, member := range family {
+		memberPrefix := withDot(member.path)
 		for k, val := range member.doc {
-			if valueKeysAreLabelValues && !isSubtree(val) {
+			kind := kindOf(memberPrefix+k, val, includeHistograms)
+			if kind == exportsNothing || kind == exportsMetric && valueKeysAreLabelValues {
 				continue
 			}
 
-			name := emittedName(prefix, k, val)
+			name := exportKey{name: emittedName(prefix, k, kind), kind: kind}
 			source := fieldSource{pathID: pathIDs[i], field: k}
 			if sources := sourcesByName[name]; !slices.Contains(sources, source) {
 				sourcesByName[name] = append(sources, source)
@@ -525,33 +540,26 @@ func familyCollisions(prefix string, family []familyMember) map[exportKey]collis
 	return groups
 }
 
-// emittedName returns the name a field is exported under, or for a document or array the name its children share.
-func emittedName(prefix, k string, val any) exportKey {
-	if isSubtree(val) {
+// emittedName returns the name a field of kind is exported under, or for a document or an array the name its children share.
+func emittedName(prefix, k string, kind fieldKind) string {
+	if kind == exportsSubtree {
 		// prometheusize trims a trailing underscore only at the end of a name, so it takes a child to show the shared part.
-		return exportKey{name: prometheusize(prefix + k + ".x"), kind: exportsSubtree}
+		return prometheusize(prefix + k + ".x")
 	}
 
-	return exportKey{name: prometheusize(prefix + k), kind: exportsMetric}
+	return prometheusize(prefix + k)
 }
 
-// isSubtree reports whether val is a document or an array, whose content is exported under names of its own.
-func isSubtree(val any) bool {
-	switch val.(type) {
-	case bson.M, map[string]any, primitive.A, []any:
-		return true
-	default:
-		return false
-	}
-}
-
-// exportingSources returns the sources whose field exports kind in a member with their collision path.
+// exportingSources returns the sources of kind that export something: for a metric, a member with their collision path holding a value.
 func exportingSources(kind fieldKind, sources []fieldSource, family []familyMember, pathIDs []int) []fieldSource {
+	if kind != exportsMetric {
+		return sources
+	}
+
 	var exporting []fieldSource
 	for _, source := range sources {
 		for i, member := range family {
-			val, ok := member.doc[source.field]
-			if ok && pathIDs[i] == source.pathID && exportedKind(val) == kind {
+			if pathIDs[i] == source.pathID && exportsValue(member.doc[source.field]) {
 				exporting = append(exporting, source)
 
 				break
@@ -560,6 +568,13 @@ func exportingSources(kind fieldKind, sources []fieldSource, family []familyMemb
 	}
 
 	return exporting
+}
+
+// exportsValue reports whether val becomes the value of a metric.
+func exportsValue(val any) bool {
+	f, _ := asFloat64(val)
+
+	return f != nil
 }
 
 // addCollisions adds the fields of sources, which share one name of kind, to groups when they collide.

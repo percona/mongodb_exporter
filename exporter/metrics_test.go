@@ -457,21 +457,54 @@ func TestFamilyCollisions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Equal(t, tc.want, familyCollisions(tc.prefix, tc.family))
+			assert.Equal(t, tc.want, familyCollisions(tc.prefix, tc.family, false))
 		})
 	}
+}
+
+func TestHistogramCollisions(t *testing.T) {
+	t.Parallel()
+
+	buckets := primitive.A{bson.M{"lowerBound": int64(0), "count": int64(1)}}
+	underCollidingDocuments := []familyMember{
+		{doc: bson.M{"histogram": buckets}, path: "systemMetrics.a b", collisionPath: []string{"a b"}},
+		{doc: bson.M{"histogram": buckets}, path: "systemMetrics.a_b", collisionPath: []string{"a_b"}},
+	}
+	nextToEmptyArray := []familyMember{{doc: bson.M{"histogram": buckets, ".histogram": primitive.A{}}, path: "systemMetrics"}}
+
+	assert.Equal(t, groupOf(exportsHistogram, "histogram"), familyCollisions("systemMetrics.a b.", underCollidingDocuments, true))
+	assert.Nil(t, familyCollisions("systemMetrics.a b.", underCollidingDocuments, false))
+	assert.Nil(t, familyCollisions("systemMetrics.", nextToEmptyArray, true))
+}
+
+// labellingCase is a document under systemMetrics with one series whose help and collision labels are checked.
+type labellingCase struct {
+	name       string
+	doc        bson.M
+	histograms bool
+	family     string
+	help       string
+	want       map[string]float64
+}
+
+func (tc labellingCase) check(t *testing.T) {
+	t.Helper()
+
+	family, ok := gatherMetrics(t, makeMetricsWithHistograms("systemMetrics", tc.doc, nil, false, tc.histograms))[tc.family]
+	require.True(t, ok)
+	assert.Equal(t, tc.help, family.GetHelp())
+	if tc.want == nil {
+		assert.Empty(t, labelValues(family, collisionLabel))
+
+		return
+	}
+	assert.Equal(t, tc.want, valuesByLabel(family, collisionLabel))
 }
 
 func TestOnlyCollidingSeriesAreLabelled(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range []struct {
-		name   string
-		doc    bson.M
-		family string
-		help   string
-		want   map[string]float64
-	}{
+	for _, tc := range []labellingCase{
 		{
 			name:   "documents without a child in common",
 			doc:    bson.M{"a b": bson.M{"x": int64(1)}, "a_b": bson.M{"y": int64(2)}},
@@ -483,12 +516,6 @@ func TestOnlyCollidingSeriesAreLabelled(t *testing.T) {
 			doc:    bson.M{"a b": primitive.A{int64(1)}, "a_b": bson.M{"x": int64(2)}},
 			family: "mongodb_sys_a_b_x",
 			help:   "systemMetrics.a_b.x",
-		},
-		{
-			name:   "skipped histogram",
-			doc:    bson.M{"histogram": primitive.A{bson.M{"lowerBound": int64(0), "count": int64(1)}}, "histogram#": bson.M{"x": int64(7)}},
-			family: "mongodb_sys_histogram_x",
-			help:   "systemMetrics.histogram#.x",
 		},
 		{
 			name:   "documents differing in a trailing underscore run",
@@ -508,19 +535,46 @@ func TestOnlyCollidingSeriesAreLabelled(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			family, ok := gatherMetrics(t, makeMetrics("systemMetrics", tc.doc, nil, false))[tc.family]
-			require.True(t, ok)
-			assert.Equal(t, tc.help, family.GetHelp())
-			if tc.want == nil {
-				assert.Empty(t, labelValues(family, collisionLabel))
-
-				return
-			}
-			assert.Equal(t, tc.want, valuesByLabel(family, collisionLabel))
+			tc.check(t)
 		})
 	}
 }
 
+func TestOnlyCollidingHistogramsAreLabelled(t *testing.T) {
+	t.Parallel()
+
+	bucket := func(count int64) primitive.A { return primitive.A{bson.M{"lowerBound": int64(0), "count": count}} }
+
+	for _, tc := range []labellingCase{
+		{
+			name:   "skipped histogram",
+			doc:    bson.M{"histogram": bucket(1), "histogram#": bson.M{"x": int64(7)}},
+			family: "mongodb_sys_histogram_x",
+			help:   "systemMetrics.histogram#.x",
+		},
+		{
+			name:       "histograms under documents that collided",
+			doc:        bson.M{"a b": bson.M{"histogram": bucket(1)}, "a_b": bson.M{"histogram": bucket(2)}},
+			histograms: true,
+			family:     "mongodb_sys_a_b_histogram_count",
+			help:       "systemMetrics.a b.histogram.count",
+			want:       map[string]float64{"a b": 1, "a_b": 2},
+		},
+		{
+			name:       "histogram next to an empty array",
+			doc:        bson.M{"histogram": bucket(1), ".histogram": primitive.A{}},
+			histograms: true,
+			family:     "mongodb_sys_histogram_count",
+			help:       "systemMetrics.histogram.count",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tc.check(t)
+		})
+	}
+}
 func TestFieldsExportedAsLabelValuesAreNotIndexed(t *testing.T) {
 	t.Parallel()
 

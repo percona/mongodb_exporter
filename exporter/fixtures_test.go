@@ -79,7 +79,11 @@ func valuesByLabel(family *dto.MetricFamily, name string) map[string]float64 {
 	for _, metric := range family.GetMetric() {
 		for _, label := range metric.GetLabel() {
 			if label.GetName() == name {
-				values[label.GetValue()] = metric.GetUntyped().GetValue()
+				value := metric.GetUntyped().GetValue()
+				if counter := metric.GetCounter(); counter != nil {
+					value = counter.GetValue()
+				}
+				values[label.GetValue()] = value
 			}
 		}
 	}
