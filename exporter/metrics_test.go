@@ -575,6 +575,7 @@ func TestOnlyCollidingHistogramsAreLabelled(t *testing.T) {
 		})
 	}
 }
+
 func TestFieldsExportedAsLabelValuesAreNotIndexed(t *testing.T) {
 	t.Parallel()
 
