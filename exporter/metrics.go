@@ -329,7 +329,7 @@ type familyMember struct {
 	collisionPath []string
 }
 
-// familyExport exports the documents of one family, which share metric names and so collision labels too.
+// familyExport exports the documents of one family.
 type familyExport struct {
 	prefix            string
 	colliding         map[exportKey]collisionGroup
@@ -458,7 +458,7 @@ const (
 	exportsHistogram
 )
 
-// exportKey is a name together with what it exports, as only names of the same kind collide.
+// exportKey is a name together with what it exports.
 type exportKey struct {
 	name string
 	kind fieldKind
@@ -542,16 +542,20 @@ func familyCollisions(prefix string, family []familyMember, includeHistograms bo
 
 // emittedName returns the name a field of kind is exported under, or for a document or an array the name its children share.
 func emittedName(prefix, k string, kind fieldKind) string {
-	// prometheusize trims a trailing underscore only at the end of a name, so it takes a child to show the shared part.
 	switch kind {
 	case exportsSubtree:
-		return prometheusize(prefix + k + ".x")
+		return childName(prefix, k)
 	case exportsHistogram:
 		return prometheusize(prefix + k + ".count")
 	case exportsNothing, exportsMetric:
 	}
 
 	return prometheusize(prefix + k)
+}
+
+// childName returns the metric name of a child of the document k, with x for the child's key.
+func childName(prefix, k string) string {
+	return prometheusize(prefix + k + ".x")
 }
 
 // exportingSources returns the sources of kind that export something: for a metric, a member with their collision path holding a value.
@@ -590,8 +594,12 @@ func addCollisions(groups map[exportKey]collisionGroup, kind fieldKind, sources 
 		}
 	}
 
-	// One field under documents that collided is walked as one family already; only its children can collide.
-	if len(sources) < 2 || kind == exportsSubtree && len(fields) < 2 {
+	if len(sources) <= 1 {
+		return groups
+	}
+
+	walkedAsOneFamily := kind == exportsSubtree && len(fields) == 1
+	if walkedAsOneFamily {
 		return groups
 	}
 
@@ -683,7 +691,7 @@ func isAlphanumeric(c byte) bool {
 	return c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
 }
 
-// collisionLabelValue returns the colliding field, or each field of a nested collision quoted, as fields can contain dots.
+// collisionLabelValue returns the colliding field, or each field of a nested collision quoted.
 func collisionLabelValue(path []string) string {
 	if len(path) == 1 {
 		return path[0]
@@ -758,9 +766,8 @@ func appendMetricValue(metrics []prometheus.Metric, prefix, name string, value a
 	}
 
 	rawMetrics := []*rawMetric{rm}
-	// Conversions drop metric_field, which would merge the colliding series again.
-	_, collided := labels[collisionLabel]
-	if renamedMetrics := metricRenameAndLabel(rm, specialConversions); renamedMetrics != nil && !collided {
+	_, skipConversions := labels[collisionLabel]
+	if renamedMetrics := metricRenameAndLabel(rm, specialConversions); renamedMetrics != nil && !skipConversions {
 		rawMetrics = renamedMetrics
 	}
 
@@ -773,7 +780,7 @@ func appendMetricValue(metrics []prometheus.Metric, prefix, name string, value a
 		}
 
 		metrics = append(metrics, metric)
-		if compatibleMode && !collided {
+		if compatibleMode && !skipConversions {
 			metrics = appendCompatibleMetric(metrics, rawMetric)
 		}
 	}
