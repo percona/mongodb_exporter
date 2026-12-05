@@ -28,14 +28,17 @@ jobs:
           - percona/percona-server-mongodb:8.0
           - percona/percona-server-mongodb:latest
 
-    runs-on: ubuntu-latest
+    # MongoDB 8.0 before 8.0.37 and 8.3 before 8.3.16 refuse to start on ubuntu-latest's
+    # 7.0.0 kernel (https://jira.mongodb.org/browse/SERVER-131779). Back to ubuntu-latest
+    # once the 8.0 and latest images used here have the fix.
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ${{ github.workspace }}/go.mod
 
