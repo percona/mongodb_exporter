@@ -85,8 +85,7 @@ type overallTarget struct {
 	wantUp   bool
 }
 
-// overallTargets is three reachable nodes and one nothing listens on, so that one request
-// covers both the serving path and the reporting of a target that is down.
+// overallTargets is three reachable nodes and one unreachable.
 func overallTargets() []overallTarget {
 	return []overallTarget{
 		{nodeName: "standalone", uri: "mongodb://127.0.0.1:" + tu.GetenvDefault("TEST_MONGODB_STANDALONE_PORT", "27017"), wantUp: true},
@@ -128,11 +127,7 @@ func assertOverallUp(t *testing.T, body string, targets []overallTarget) {
 	}
 }
 
-// /scrapeall serves every target with the connection pool on, which is the default, and with
-// it off. The pooled half is what the default flip made the common case: one client per target
-// outlives the request that built it, and the next request reuses it rather than connecting
-// again -- which is also the half where a request holds a client other scrapes can evict, since
-// the handler takes every client up front and only then collects.
+// /scrapeall serves every target with the connection pool on (the default) and off.
 func TestOverallHandler(t *testing.T) {
 	t.Parallel()
 
@@ -174,8 +169,7 @@ func TestOverallHandler(t *testing.T) {
 				}
 			}
 
-			// The second request reports the same thing off the same clients: still up, and the
-			// pooled ones neither replaced nor disconnected by the request that used them.
+			// The second request reuses the same pooled clients, still connected.
 			assertOverallUp(t, scrapeAll(t, exporters), targets)
 
 			for i, target := range targets {

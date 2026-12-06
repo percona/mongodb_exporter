@@ -261,8 +261,7 @@ func TestConnect(t *testing.T) {
 	})
 }
 
-// newPooledExporter builds an exporter that reuses one client. It skips New, whose
-// background initial connect would race with tests that drive getClient themselves.
+// newPooledExporter builds a pooled exporter, skipping New's background connect.
 func newPooledExporter(t *testing.T) *Exporter {
 	t.Helper()
 
@@ -292,11 +291,8 @@ func cachedClient(e *Exporter) *mongo.Client {
 	return nil
 }
 
-// blackHoleMongo returns the address of a listener that accepts connections and never
-// answers, so a driver handshake against it blocks until its own timeout rather than
-// failing fast the way a closed port would. The returned channel is closed once the first
-// connection has been accepted, which is when a connect is provably in flight, and the
-// counter says how many were accepted in all, which tells a hung handshake from a redial loop.
+// blackHoleMongo listens but never answers, so a handshake hangs until timeout. It returns the
+// address, a channel closed on the first accept, and the accept count.
 func blackHoleMongo(t *testing.T) (string, <-chan struct{}, *atomic.Int32) {
 	t.Helper()
 
@@ -308,9 +304,7 @@ func blackHoleMongo(t *testing.T) (string, <-chan struct{}, *atomic.Int32) {
 	dialed := make(chan struct{})
 	var accepts atomic.Int32
 	go func() {
-		// Every accepted connection is kept until the listener closes. Dropping the reference
-		// would let the net package's finalizer close it at the next GC, and the driver would
-		// see a reset instead of a hung handshake.
+		// Keep accepted conns referenced so a GC finalizer cannot close them into a reset.
 		var conns []net.Conn
 		defer func() {
 			for _, conn := range conns {
@@ -333,9 +327,8 @@ func blackHoleMongo(t *testing.T) (string, <-chan struct{}, *atomic.Int32) {
 	return listener.Addr().String(), dialed, &accepts
 }
 
-// stallingMongo proxies TCP to a live mongod, so a client built through it is a real one, and
-// can then withhold the reply to an operation already sent, which keeps that operation's
-// connection checked out of the driver's pool for as long as the test needs it.
+// stallingMongo proxies TCP to a live mongod and can withhold replies, keeping an operation's
+// connection checked out.
 type stallingMongo struct {
 	listener net.Listener
 	upstream string
@@ -373,8 +366,7 @@ func (p *stallingMongo) addr() string {
 	return p.listener.Addr().String()
 }
 
-// stall stops forwarding while holding sockets open. The returned channel closes once traffic
-// has actually been withheld, which is when an operation is provably in flight.
+// stall stops forwarding; the returned channel closes once a message is actually withheld.
 func (p *stallingMongo) stall() <-chan struct{} {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -434,8 +426,7 @@ func (p *stallingMongo) pipe(dst, src net.Conn) {
 	}
 }
 
-// gate blocks for as long as the proxy is stalled, waking whoever is waiting on the first
-// message it withholds.
+// gate blocks while the proxy is stalled, first waking stall's waiters.
 func (p *stallingMongo) gate() {
 	p.mu.Lock()
 	stalled := p.stalled
@@ -477,10 +468,8 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// A client whose health check keeps failing is dropped, so the next scrape builds a new one.
-// Nothing else ever replaces the pooled client, so this is what picks up changes the driver
-// reads once, such as rotated TLS material. One failure is not enough: a server mid-election
-// recovers on its own, and rebuilding would only add churn.
+// A client failing repeated health checks is dropped so the next scrape builds a new one,
+// but a single failure is not enough.
 func TestGlobalConnPoolDropsClientAfterRepeatedPingFailures(t *testing.T) {
 	t.Parallel()
 
@@ -490,9 +479,8 @@ func TestGlobalConnPoolDropsClientAfterRepeatedPingFailures(t *testing.T) {
 	e.opts.URI = "mongodb://" + addr + "/admin"
 	e.opts.ConnectTimeoutMS = 200
 
-	// A client that cannot reach its server fails every health check with a selection error.
-	// That is the transient-looking failure the counter exists for, as opposed to the
-	// disconnected sentinel, which is dropped on sight and so would not exercise it.
+	// An unreachable server fails with a selection error, exercising the counter rather than
+	// the disconnected fast path.
 	clientOpts, err := clientOptionsFor(e.opts)
 	require.NoError(t, err)
 	unreachable, err := mongo.Connect(ctx, clientOpts)
@@ -509,18 +497,13 @@ func TestGlobalConnPoolDropsClientAfterRepeatedPingFailures(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, cachedClient(e), "failing client stayed cached")
 
-	// The disconnect runs off the scrape's goroutine, so that the scrape does not wait for
-	// in-flight collections to hand their connections back. It still has to happen: a client
-	// left connected keeps its topology and monitor goroutines for the life of the process.
+	// The disconnect runs in the background but must still happen, or the topology leaks.
 	require.Eventually(t, func() bool {
 		return errors.Is(unreachable.Ping(ctx, nil), mongo.ErrClientDisconnected)
 	}, 5*time.Second, 20*time.Millisecond, "the dropped client was never disconnected")
 }
 
-// Health checks run concurrently, and one against an unreachable server outlives the recovery
-// it is reporting on: three can be in flight, a later one can pass once the server is back,
-// and the three can then fail. Counting those would evict the client the later check just
-// proved healthy, and disconnect it under the scrape that is collecting on it.
+// Failures from checks that started before a passing one are stale and must not evict.
 func TestPooledClientIgnoresHealthChecksOvertakenByAPass(t *testing.T) {
 	t.Parallel()
 
@@ -534,15 +517,13 @@ func TestPooledClientIgnoresHealthChecksOvertakenByAPass(t *testing.T) {
 		require.False(t, pooled.fail(gen), "a check the pass overtook counted towards eviction")
 	}
 
-	// Checks that begin after the pass still evict on their own account. A round at a time,
-	// since only the first failure of a round counts.
+	// Checks started after the pass still evict, one round at a time.
 	for i := range maxConsecutivePingFailures {
 		last := i == maxConsecutivePingFailures-1
 		assert.Equal(t, last, pooled.fail(pooled.generation()), "failure %d of %d", i+1, maxConsecutivePingFailures)
 	}
 
-	// Reaching the threshold claims the eviction, and no check that passes afterwards can give
-	// the client back: the claiming check has yet to disconnect it.
+	// Once the eviction is claimed, a later pass cannot give the client back.
 	require.False(t, pooled.pass(), "a pass resurrected a client already claimed for eviction")
 
 	// And a pass in the middle of a run starts the count over.
@@ -557,18 +538,15 @@ func TestPooledClientIgnoresHealthChecksOvertakenByAPass(t *testing.T) {
 	}
 }
 
-// A check that runs out of the scrape's budget still tells us the client did not answer, and
-// has to count. While it did not, a wedged client stayed cached for the life of the process
-// whenever the scrape budget was shorter than the driver's server-selection timeout -- which
-// the driver's own 30s default makes the common case, not the exotic one.
+// A check that runs out of scrape budget still counts, or a wedged client stays cached whenever
+// the budget is shorter than the driver's selection timeout.
 func TestGlobalConnPoolDropsClientWhenScrapesOutrunTheDriverTimeout(t *testing.T) {
 	t.Parallel()
 
 	e := newPooledExporter(t)
 	addr, _, _ := blackHoleMongo(t)
 	e.opts.URI = "mongodb://" + addr + "/admin"
-	// Server selection outlasts every scrape below, so no check can fail on anything but the
-	// scrape's own deadline.
+	// Selection outlasts every scrape below, so checks can only fail on the scrape deadline.
 	e.opts.ConnectTimeoutMS = 30000
 
 	clientOpts, err := clientOptionsFor(e.opts)
@@ -588,9 +566,7 @@ func TestGlobalConnPoolDropsClientWhenScrapesOutrunTheDriverTimeout(t *testing.T
 	require.Nil(t, cachedClient(e), "a client that never answers inside the scrape budget stayed cached")
 }
 
-// The other half of that: a scrape Prometheus hung up on has its context cancelled mid-ping,
-// and what comes back is evidence about the cancellation, not about the client. Three of those
-// in a row must not evict a client with nothing wrong with it.
+// A check cancelled because Prometheus hung up says nothing about the client and must not count.
 func TestGlobalConnPoolIgnoresCancelledHealthChecks(t *testing.T) {
 	t.Parallel()
 
@@ -619,8 +595,7 @@ func TestGlobalConnPoolIgnoresCancelledHealthChecks(t *testing.T) {
 	require.Same(t, unreachable, cachedClient(e), "scrapes their caller hung up on evicted the client")
 }
 
-// A passing health check retires the failures before it, which is what makes the count
-// consecutive. Without that, any three failures across a client's whole life would evict it.
+// A passing check resets the failure count, so only consecutive failures evict.
 func TestGlobalConnPoolPassRetiresEarlierFailures(t *testing.T) {
 	t.Parallel()
 
@@ -651,9 +626,8 @@ func TestGlobalConnPoolPassRetiresEarlierFailures(t *testing.T) {
 	require.NotNil(t, cachedClient(e), "failures a pass should have retired evicted the client")
 }
 
-// The threshold and the eviction are two steps, and the client stays in the cache between
-// them. A scrape whose own health check passes in that window must not collect on a client the
-// claiming check is about to disconnect underneath it.
+// A scrape whose check passes after another check claimed the eviction must not get the client
+// that is about to be disconnected.
 func TestGlobalConnPoolPassDoesNotHandOutAClaimedClient(t *testing.T) {
 	t.Parallel()
 
@@ -667,23 +641,19 @@ func TestGlobalConnPoolPassDoesNotHandOutAClaimedClient(t *testing.T) {
 	pooled := e.client.Load()
 	require.NotNil(t, pooled)
 
-	// A concurrent check fails the last time it can, claiming the eviction, and is descheduled
-	// before it swaps the client out of the cache.
+	// A concurrent check claims the eviction but has not yet swapped the client out.
 	for i := range maxConsecutivePingFailures {
 		last := i == maxConsecutivePingFailures-1
 		require.Equal(t, last, pooled.fail(pooled.generation()), "failure %d of %d", i+1, maxConsecutivePingFailures)
 	}
 
-	// This scrape's health check passes -- the server is reachable -- and is refused anyway.
+	// This scrape's check passes but is refused anyway.
 	_, err = e.getClient(ctx)
 	require.ErrorIs(t, err, errClientEvicted)
 	require.Same(t, client, cachedClient(e), "the passing check evicted the client itself")
 }
 
-// A concurrency guard for the packed health word: many checks in one generation, released
-// together. -race catches the word losing its atomicity, and the totals catch the arithmetic
-// going wrong under contention -- including the compare-and-swap giving way to a plain store,
-// which at this many checks loses enough of them to fail outright rather than intermittently.
+// Many concurrent checks per round: -race catches non-atomic access, the totals catch lost updates.
 func TestPooledClientHealthStateUnderConcurrency(t *testing.T) {
 	t.Parallel()
 
@@ -694,8 +664,7 @@ func TestPooledClientHealthStateUnderConcurrency(t *testing.T) {
 
 	var drops atomic.Int32
 
-	// A round's worth of checks all fail together, and the rounds are consecutive. However the
-	// checks within a round interleave, the round counts once.
+	// Each round's checks fail together and must count once.
 	for range maxConsecutivePingFailures {
 		gen := pooled.generation()
 
@@ -715,18 +684,15 @@ func TestPooledClientHealthStateUnderConcurrency(t *testing.T) {
 		wg.Wait()
 	}
 
-	// Exactly one check stores the count that crosses the threshold, so exactly one is told it
-	// has the eviction.
+	// Exactly one check claims the eviction.
 	assert.Equal(t, int32(1), drops.Load(), "the eviction was claimed more than once")
 
-	// One failure per round and no more: a lost update would leave the total short, and a round
-	// counting twice would overshoot.
+	// Exactly one failure counted per round.
 	assert.Equal(t, uint64(maxConsecutivePingFailures), pooled.health.Load()&healthFailureMask,
 		"a round did not count exactly one of its concurrent checks")
 }
 
-// The whole point of the pool: the client outlives the request that built it, and the next
-// scrape reuses that same live client rather than building its own.
+// The pooled client outlives the request that built it and is reused by the next scrape.
 func TestGlobalConnPoolHandlerReusesOneLiveClient(t *testing.T) {
 	t.Parallel()
 
@@ -760,8 +726,7 @@ func TestGlobalConnPoolHandlerReusesOneLiveClient(t *testing.T) {
 	t.Cleanup(func() { _ = first.Disconnect(context.Background()) })
 }
 
-// A disconnected client never recovers, so waiting for it to fail the count out would report
-// mongodb_up 0 for scrapes that could have been served by a new client.
+// A disconnected client never recovers, so it is dropped without waiting for the threshold.
 func TestGlobalConnPoolDropsDisconnectedClientAtOnce(t *testing.T) {
 	t.Parallel()
 
@@ -784,9 +749,8 @@ func TestGlobalConnPoolDropsDisconnectedClientAtOnce(t *testing.T) {
 	require.NoError(t, second.Disconnect(ctx))
 }
 
-// The pooled client is built during whichever scrape happens to find the cache empty, but
-// it has to outlive that scrape. This holds because the driver connects the topology
-// without a context and does not retain the one passed to mongo.Connect.
+// The pooled client outlives the scrape that built it, since the driver does not retain the
+// context passed to mongo.Connect.
 func TestGlobalConnPoolClientOutlivesCreatingScrape(t *testing.T) {
 	t.Parallel()
 
@@ -806,15 +770,12 @@ func TestGlobalConnPoolClientOutlivesCreatingScrape(t *testing.T) {
 	assert.NoError(t, second.Ping(t.Context(), nil))
 }
 
-// Giving up on the scrape budget must not cancel the connect: a budget shorter than one
-// connect would otherwise leave the pool permanently empty, so every scrape would keep
-// paying for an attempt that can never finish.
+// A scrape giving up must not cancel the connect, or a short budget would keep the pool empty.
 func TestGlobalConnPoolCacheWarmsAfterScrapeGivesUp(t *testing.T) {
 	t.Parallel()
 
 	e := newPooledExporter(t)
-	// Keep the flight's budget under the wait below, so a flight still running when the test
-	// ends cannot land a client nobody disconnects.
+	// Keep the flight's budget under the wait below, so no client lands after cleanup.
 	e.opts.ConnectTimeoutMS = 5000
 	t.Cleanup(func() {
 		if client := cachedClient(e); client != nil {
@@ -835,9 +796,7 @@ func TestGlobalConnPoolCacheWarmsAfterScrapeGivesUp(t *testing.T) {
 		"the connect was cancelled along with the scrape, leaving the pool empty")
 }
 
-// A scrape must not wait out a connect somebody else started -- the one New runs in the
-// background, or another scrape's -- even though that connect is deliberately given a
-// budget of its own, longer than any single scrape's.
+// A scrape must not wait out a connect another caller started.
 func TestGlobalConnPoolScrapeGivesUpOnConnectInFlight(t *testing.T) {
 	t.Parallel()
 
@@ -852,8 +811,7 @@ func TestGlobalConnPoolScrapeGivesUpOnConnectInFlight(t *testing.T) {
 		_, _ = e.getClient(context.Background())
 	}()
 
-	// Only once the listener has accepted is a connect provably under way. Without this the
-	// scrape below could win the race and simply do its own connect.
+	// Wait for the accept so the scrape below joins an in-flight connect.
 	select {
 	case <-dialed:
 	case <-time.After(10 * time.Second):
@@ -870,9 +828,7 @@ func TestGlobalConnPoolScrapeGivesUpOnConnectInFlight(t *testing.T) {
 
 	require.Error(t, err)
 
-	// Anchored to the flight's budget -- connect plus selection -- rather than to a small
-	// multiple of the scrape's. What the scrape must not do is wait for the flight, and a loaded
-	// runner that adds a second to a 300ms deadline is not that.
+	// Bounded by the flight's budget rather than the scrape's, to tolerate slow runners.
 	flightBudget := 2 * time.Duration(e.opts.ConnectTimeoutMS) * time.Millisecond
 	assert.Less(t, elapsed, flightBudget/2,
 		"scrape waited for the in-flight connect instead of giving up on its budget")
@@ -884,15 +840,11 @@ func TestGlobalConnPoolScrapeGivesUpOnConnectInFlight(t *testing.T) {
 		t.Fatal("the background connect never returned")
 	}
 
-	// A handshake the listener holds open is dialled once, or a few times if the heartbeat times
-	// out and redials before selection gives up. How often the driver does that is not a
-	// contract, so the bound is only tight enough to catch the fixture letting the socket go,
-	// which would hand the driver a reset every half second and dial into double figures.
+	// A few redials are normal; many mean the fixture dropped the socket and the driver saw resets.
 	assert.Less(t, accepts.Load(), int32(6), "the black hole did not hold the connection open")
 }
 
-// A flight nobody waits on any more still has to say why it failed: the scrapes that started
-// it logged only their own deadline, and nothing else sees the cause.
+// A failed flight logs its cause, since the scrapes that started it only saw their deadline.
 func TestGlobalConnPoolLogsConnectFailureAfterScrapesGaveUp(t *testing.T) {
 	t.Parallel()
 
@@ -915,8 +867,7 @@ func TestGlobalConnPoolLogsConnectFailureAfterScrapesGaveUp(t *testing.T) {
 	assert.Contains(t, logs.String(), "server selection error", "the log carries the cause, not just a deadline")
 }
 
-// singleflight re-raises a panic from a flight on a goroutine of its own, where nothing can
-// recover it, so a connect that panics has to come back as an error from inside the flight.
+// A connect panic must come back as an error, since singleflight re-panics where nothing recovers.
 func TestGlobalConnPoolBuildTurnsPanicIntoError(t *testing.T) {
 	t.Parallel()
 
@@ -927,8 +878,7 @@ func TestGlobalConnPoolBuildTurnsPanicIntoError(t *testing.T) {
 	require.ErrorIs(t, res.Err, errConnectPanicked)
 }
 
-// New warms the pool in the background only when there is a pool to warm. Without one a
-// connect at startup serves nobody, since every scrape builds its own client.
+// New warms the pool only when pooling; otherwise every scrape builds its own client.
 func TestNewConnectsAtStartupOnlyForPool(t *testing.T) {
 	t.Parallel()
 
@@ -955,10 +905,7 @@ func TestNewConnectsAtStartupOnlyForPool(t *testing.T) {
 	}
 }
 
-// A scrape that runs out of time must not cost us the pool: the client is healthy, only that
-// request is over. This has to hold however many of them expire, because concurrent scrapes
-// of one target run out independently -- counting them would let three that expire together
-// evict a client with nothing wrong with it.
+// Expired scrapes must not evict a healthy client, however many expire together.
 func TestGlobalConnPoolKeepsClientOnTransientError(t *testing.T) {
 	t.Parallel()
 
@@ -1090,10 +1037,8 @@ func TestMongoUpMetric(t *testing.T) {
 	}
 }
 
-// The connect budget has to be one number, used both for the driver's own timeouts and for
-// the deadline a caller wraps around the attempt. When they disagreed, the outer deadline
-// silently won: a URI asking for more than --mongodb.connect-timeout-ms had its handshake
-// aborted on every scrape, so mongodb_up stayed 0 permanently rather than transiently.
+// Driver timeouts and the caller's connect deadline must agree, or a shorter outer deadline
+// aborts every handshake.
 //
 //nolint:funlen
 func TestClientOptionsForResolvesTimeoutsForBothPaths(t *testing.T) {
@@ -1104,19 +1049,15 @@ func TestClientOptionsForResolvesTimeoutsForBothPaths(t *testing.T) {
 	tests := map[string]struct {
 		uri              string
 		connectTimeoutMS int
-		// wantConnect and wantSelection are what a per-scrape client is given, where the
-		// scrape's own context is the bound and a zero is honoured as "no timeout".
+		// Per-scrape client: the scrape's context bounds it, so zero stays unbounded.
 		wantConnect   time.Duration
 		wantSelection time.Duration
-		// wantBoundedConnect, wantBoundedSelection and wantBudget are what the detached pooled
-		// connect is given, where a zero would mean the pool could never fill.
+		// Detached pooled connect: zero is replaced by the default.
 		wantBoundedConnect   time.Duration
 		wantBoundedSelection time.Duration
 		wantBudget           time.Duration
 	}{
-		// connectTimeoutMS says nothing about how long selection may take, so selection keeps
-		// the driver's default. Deriving it from the connect timeout would shrink the window a
-		// scrape needs to ride out an election.
+		// connectTimeoutMS alone leaves selection at the driver default.
 		"connect timeout in the uri keeps the default selection window": {
 			uri:                  uri + "?connectTimeoutMS=8000",
 			connectTimeoutMS:     5000,
@@ -1126,9 +1067,7 @@ func TestClientOptionsForResolvesTimeoutsForBothPaths(t *testing.T) {
 			wantBoundedSelection: defaultConnectTimeout,
 			wantBudget:           8*time.Second + defaultConnectTimeout,
 		},
-		// A zero connect timeout is the driver's "no dial timeout", not an unset one: the flag
-		// must not replace it, nor selection be narrowed as if the URI had said nothing. Only
-		// the detached pooled connect, which has no caller's context to stop it, replaces it.
+		// A zero from the URI means no timeout; only the pooled connect replaces it.
 		"zero connect timeout in the uri is kept per scrape and bounded for the pool": {
 			uri:                  uri + "?connectTimeoutMS=0",
 			connectTimeoutMS:     5000,
@@ -1156,10 +1095,7 @@ func TestClientOptionsForResolvesTimeoutsForBothPaths(t *testing.T) {
 			wantBoundedSelection: 2 * time.Second,
 			wantBudget:           10 * time.Second,
 		},
-		// The reverse ordering is the one that used to break: taking the budget from the
-		// connect side alone expired the caller's deadline at 2s while the operator's 8s
-		// selection window was still running, so the scrape reported its own deadline
-		// rather than the setting.
+		// The budget must include the selection timeout, not just the connect timeout.
 		"selection timeout longer than connect widens the budget": {
 			uri:                  uri + "?connectTimeoutMS=2000&serverSelectionTimeoutMS=8000",
 			connectTimeoutMS:     5000,
@@ -1178,9 +1114,7 @@ func TestClientOptionsForResolvesTimeoutsForBothPaths(t *testing.T) {
 			wantBoundedSelection: 8 * time.Second,
 			wantBudget:           13 * time.Second,
 		},
-		// A per-scrape client keeps the zero: the scrape's context is the bound the operator
-		// asked for. The pooled connect has no such bound, and would select forever, leaving
-		// the pool empty for good, so there the zero becomes the fallback.
+		// Zero stays unbounded per scrape; the pooled connect falls back to the default.
 		"zero selection timeout in the uri is kept per scrape and bounded for the pool": {
 			uri:                  uri + "?connectTimeoutMS=5000&serverSelectionTimeoutMS=0",
 			connectTimeoutMS:     5000,
@@ -1226,8 +1160,7 @@ func TestClientOptionsForResolvesTimeoutsForBothPaths(t *testing.T) {
 	}
 }
 
-// The driver never prunes idle connections by default and reuses them without checking they
-// are still open, so a socket a middlebox dropped between scrapes would fail the next one.
+// Idle connections are pruned, since the driver otherwise reuses them unchecked.
 func TestClientOptionsForPrunesIdleConnections(t *testing.T) {
 	t.Parallel()
 
@@ -1244,12 +1177,8 @@ func TestClientOptionsForPrunesIdleConnections(t *testing.T) {
 	assert.Equal(t, time.Second, *clientOpts.MaxConnIdleTime, "the uri's own setting was overridden")
 }
 
-// A flight must never displace a client already in the cache. singleflight retires its key
-// when a flight returns, so a scrape that read an empty cache and arrives after an earlier
-// flight finished starts a second flight rather than joining the first. Connecting again
-// would strand the cached client: nothing in the pooled path ever disconnects one, so its
-// topology, monitor goroutines and heartbeat connections would outlive it -- background
-// load on the very MongoDB this pool exists to take load off.
+// A flight started after an earlier one finished must return the cached client rather than
+// connect again and strand it.
 func TestGlobalConnPoolBuildDoesNotOrphanCachedClient(t *testing.T) {
 	t.Parallel()
 
@@ -1267,16 +1196,8 @@ func TestGlobalConnPoolBuildDoesNotOrphanCachedClient(t *testing.T) {
 	assert.Same(t, first, cachedClient(e), "the cached client was displaced, and nothing disconnects it")
 }
 
-// The context a teardown disconnect runs on has two jobs, and they pull against each other.
-// Disconnect sends endSessions first, which selects a server: against one that went away, with
-// --mongodb.connect-timeout-ms=0 leaving no selection timeout, only the context can stop it
-// waiting. But bounding it with a deadline is what puts the driver into the graceful wait that
-// spins on a core, so the bound has to be cancellation.
-//
-// This is asserted on the context rather than on a disconnect against a server made to vanish:
-// the driver expires its own session pool somewhere in there, and when it wins that race
-// endSessions has nothing to send and comes back at once however it was bounded -- so the
-// end-to-end version reported success for the unfixed code about half the time.
+// The teardown context must be cancellable but carry no deadline, which would make the driver
+// busy-wait. Asserted on the context, since an end-to-end check races session expiry.
 func TestDisconnectContextIsCancelledAndCarriesNoDeadline(t *testing.T) {
 	t.Parallel()
 
@@ -1302,19 +1223,14 @@ func TestDisconnectContextIsCancelledAndCarriesNoDeadline(t *testing.T) {
 	}
 }
 
-// A deadline on Disconnect is read by the driver as a request to wait for checked-out
-// connections to come back, and that wait is a loop with a default branch which spins on a core
-// until the deadline passes. A context that can only be cancelled skips the wait altogether.
-//
-// The control arm is what makes the fast half mean anything: if no connection were checked out,
-// both halves would return at once and the assertion below would pass for the wrong reason.
+// A deadline makes Disconnect busy-wait for checked-out connections; a cancel-only context does
+// not. The deadline arm proves a connection was actually checked out.
 func TestDisconnectDoesNotWaitForCheckedOutConnections(t *testing.T) {
 	t.Parallel()
 
 	const graceful = time.Second
 
-	// A proxy each, so that the message one client has withheld cannot be mistaken for the
-	// other's, and so that both connect before either stalls.
+	// A proxy per client, so both connect before either stalls.
 	withHeldConnection := func() *mongo.Client {
 		proxy := newStallingMongo(t, "127.0.0.1:"+tu.MongoDBS1PrimaryPort)
 
@@ -1328,9 +1244,7 @@ func TestDisconnectDoesNotWaitForCheckedOutConnections(t *testing.T) {
 		}()
 		<-gated
 
-		// The withheld message may have been a heartbeat rather than the count; a moment here
-		// lets the count reach the proxy too. If it has not, the control arm below fails loudly
-		// rather than letting the subject pass for the wrong reason.
+		// The withheld message may be a heartbeat; give the count time to reach the proxy too.
 		time.Sleep(200 * time.Millisecond)
 
 		return client
@@ -1356,10 +1270,7 @@ func TestDisconnectDoesNotWaitForCheckedOutConnections(t *testing.T) {
 		"Disconnect waited for checked-out connections, so it was handed a deadline")
 }
 
-// PMM scrapes one exporter from several jobs at once, so the health checks of a round run
-// concurrently rather than one after another. Counting each of them separately takes a client
-// from healthy to evicted inside a single transient event, which is not the three rounds
-// maxConsecutivePingFailures is meant to buy.
+// Concurrent checks from several scrape jobs failing on one event count as one failure.
 func TestPooledClientCountsOneFailurePerRound(t *testing.T) {
 	t.Parallel()
 
@@ -1389,23 +1300,15 @@ func TestPooledClientCountsOneFailurePerRound(t *testing.T) {
 	require.True(t, evicted, "consecutive failing rounds never reached the threshold")
 }
 
-// mongodb_up is the one metric a scrape has to carry whatever else went wrong: its absence
-// reads as a stale series rather than as a target that is down, so nothing alerts. A scrape
-// that spent its whole budget in setup -- which is what a replica set with no primary does to
-// the commands makeRegistry runs, now that a secondary is enough to connect -- must still
-// report it.
-//
-// What it reports has to come from a ping that ran. On a spent context the driver fails one
-// instantly, and publishing that as a zero asserts the server is down on no evidence: a
-// deployment whose setup never fits in the budget would then report a healthy server down for
-// as long as it stays large.
+// mongodb_up must be reported even when setup spent the scrape budget, and from a ping that
+// actually ran rather than one failed instantly on the spent context.
 func TestGeneralCollectorReportsUpAfterScrapeBudgetIsSpent(t *testing.T) {
 	t.Parallel()
 
 	upValue := func(t *testing.T, client *mongo.Client) float64 {
 		t.Helper()
 
-		// Spent by the time the collectors are described, exactly as it is when setup ran it out.
+		// Spent before the collectors are described, as when setup ran it out.
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
@@ -1445,8 +1348,7 @@ func TestGeneralCollectorReportsUpAfterScrapeBudgetIsSpent(t *testing.T) {
 	t.Run("server does not answer", func(t *testing.T) {
 		t.Parallel()
 
-		// mongo.Connect does not reach the server, so this is a client to a port nothing
-		// listens on -- the shape of one whose server went away mid-scrape.
+		// A client to a port nothing listens on, like one whose server went away.
 		clientOpts := options.Client().ApplyURI("mongodb://127.0.0.1:1").
 			SetDirect(true).
 			SetServerSelectionTimeout(upProbeTimeout)
@@ -1459,12 +1361,8 @@ func TestGeneralCollectorReportsUpAfterScrapeBudgetIsSpent(t *testing.T) {
 	})
 }
 
-// Every scrape of one target has to label mongodb_up the same way. The node type is read on
-// the scrape's own context, so a scrape that spent its budget in setup fails that lookup and
-// would fall back to the empty cluster_role -- publishing mongodb_up{cluster_role=""} beside
-// the mongodb_up{cluster_role="mongod"} every earlier scrape produced. The labelled series
-// then goes stale while an unrelated one carries on next to it, which is exactly the stale
-// series the ungated Describe exists to prevent.
+// A spent scrape keeps the last known cluster_role, or mongodb_up gets a second series and the
+// watched one goes stale.
 func TestRegistryKeepsClusterRoleWhenScrapeBudgetIsSpent(t *testing.T) {
 	t.Parallel()
 
@@ -1501,7 +1399,7 @@ func TestRegistryKeepsClusterRoleWhenScrapeBudgetIsSpent(t *testing.T) {
 
 	require.Equal(t, string(typeMongod), clusterRole(t.Context()), "a scrape with budget to spare mislabelled the target")
 
-	// Spent, exactly as it is when the setup commands ran it out.
+	// Spent, as when setup ran it out.
 	spent, cancel := context.WithCancel(t.Context())
 	cancel()
 

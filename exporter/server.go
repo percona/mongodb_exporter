@@ -132,8 +132,7 @@ func OverallTargetsHandler(exporters []*Exporter, logger *slog.Logger) http.Hand
 				e.logger.Error("Cannot connect to MongoDB", "error", err)
 			}
 
-			// Close client after usage. Off the serving goroutine: a client whose server vanished
-			// takes disconnectTimeout to give up, and this request has its answer already.
+			// Close client after usage, in the background since it can take up to disconnectTimeout.
 			if !e.opts.GlobalConnPool {
 				defer func() {
 					if client != nil {

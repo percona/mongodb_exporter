@@ -62,8 +62,7 @@ func (d *baseCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 }
 
-// describe runs collect and caches what it produces, whatever is left of the scrape's budget.
-// It is what a collector that must report even on a spent budget uses in place of Describe.
+// describe runs collect and caches its metrics regardless of the scrape's remaining budget.
 func (d *baseCollector) describe(ch chan<- *prometheus.Desc, collect func(mCh chan<- prometheus.Metric)) {
 	d.lock.Lock()
 	defer d.lock.Unlock()

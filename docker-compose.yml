@@ -329,13 +329,10 @@ services:
             - kerberos-config:/krb5
         command: >
             mongod --bind_ip_all --auth --setParameter authenticationMechanisms=GSSAPI,SCRAM-SHA-256
-        # MONGO_INITDB_ROOT_USERNAME makes the entrypoint create the root user on a temporary
-        # mongod bound to 127.0.0.1 before starting the real one on 0.0.0.0. The second bind
-        # loses that race often enough to fail CI, so let the container come back: by then the
-        # data directory has the user and the entrypoint skips the temporary server entirely.
+        # The entrypoint's temporary init mongod can make the real one's bind fail; on restart the
+        # root user already exists, so the init step is skipped.
         restart: on-failure:5
-        # Probing the container's own name rather than 127.0.0.1 keeps the temporary server
-        # from ever reporting healthy.
+        # Probe the container name, not 127.0.0.1, so the temporary server never reports healthy.
         healthcheck:
             test: [ "CMD", "mongosh", "--quiet", "--host", "psmdb-kerberos", "--eval", "quit(db.runCommand({ ping: 1 }).ok ? 0 : 2)" ]
             interval: 5s
