@@ -132,13 +132,16 @@ func OverallTargetsHandler(exporters []*Exporter, logger *slog.Logger) http.Hand
 				e.logger.Error("Cannot connect to MongoDB", "error", err)
 			}
 
-			// Close client after usage.
+			// Close client after usage, in the background since it can take up to disconnectTimeout.
 			if !e.opts.GlobalConnPool {
 				defer func() {
 					if client != nil {
-						if err := client.Disconnect(ctx); err != nil {
-							logger.Error("Cannot disconnect client", "error", err)
-						}
+						go func() {
+							err := disconnectClient(ctx, client)
+							if err != nil {
+								logger.Error("Cannot disconnect client", "error", err)
+							}
+						}()
 					}
 				}()
 			}
