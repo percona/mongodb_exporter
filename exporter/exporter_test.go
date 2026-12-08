@@ -749,6 +749,72 @@ func TestGlobalConnPoolDropsDisconnectedClientAtOnce(t *testing.T) {
 	require.NoError(t, second.Disconnect(ctx))
 }
 
+// Dropping the exporter's user logs out the pooled client's connections for good, even once the
+// user is re-created (as a PBM logical restore does), and ping still passes on them.
+func TestGlobalConnPoolLogsInAgainAfterUserIsRecreated(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	hostPort := net.JoinHostPort("127.0.0.1", tu.GetenvDefault("TEST_MONGODB_S2_PRIMARY_PORT", "17004"))
+
+	root, err := mongo.Connect(ctx, options.Client().
+		ApplyURI(fmt.Sprintf("mongodb://admin:admin@%s/admin", hostPort)).SetDirect(true))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Disconnect(context.Background()) })
+
+	const user, password = "pooled_relogin", "pooled_relogin_pwd" //nolint:gosec // test-only user
+	admin := root.Database("admin")
+	createUser := bson.D{
+		{Key: "createUser", Value: user},
+		{Key: "pwd", Value: password},
+		{Key: "roles", Value: bson.A{"clusterMonitor", bson.D{{Key: "role", Value: "read"}, {Key: "db", Value: "local"}}}},
+	}
+	dropUser := bson.D{{Key: "dropUser", Value: user}}
+
+	_ = admin.RunCommand(ctx, dropUser).Err()
+	require.NoError(t, admin.RunCommand(ctx, createUser).Err())
+	t.Cleanup(func() { _ = admin.RunCommand(context.Background(), dropUser).Err() })
+
+	e := newPooledExporter(t)
+	e.opts.URI = fmt.Sprintf("mongodb://%s:%s@%s/admin", user, password, hostPort)
+
+	// listDatabases needs an authenticated connection, as every collector's command does.
+	listDatabases := func(client *mongo.Client) error {
+		_, err := client.ListDatabaseNames(ctx, bson.D{})
+
+		return err //nolint:wrapcheck
+	}
+
+	first, err := e.getClient(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = first.Disconnect(context.Background()) })
+	require.NoError(t, listDatabases(first))
+
+	require.NoError(t, admin.RunCommand(ctx, dropUser).Err())
+
+	_, err = e.getClient(ctx)
+	require.Error(t, err, "a scrape got a client while the exporter's user did not exist")
+	assert.Nil(t, cachedClient(e), "the logged-out client stayed cached")
+
+	require.NoError(t, admin.RunCommand(ctx, createUser).Err())
+
+	second, err := e.getClient(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = second.Disconnect(context.Background()) })
+	assert.NotSame(t, first, second)
+	assert.NoError(t, listDatabases(second), "the scrape after the user was re-created got a logged-out client")
+
+	// A restore can also finish between two scrapes, so no scrape sees the user missing.
+	require.NoError(t, admin.RunCommand(ctx, dropUser).Err())
+	require.NoError(t, admin.RunCommand(ctx, createUser).Err())
+
+	third, err := e.getClient(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = third.Disconnect(context.Background()) })
+	assert.NotSame(t, second, third)
+	assert.NoError(t, listDatabases(third), "the scrape after the user was re-created got a logged-out client")
+}
+
 // The pooled client outlives the scrape that built it, since the driver does not retain the
 // context passed to mongo.Connect.
 func TestGlobalConnPoolClientOutlivesCreatingScrape(t *testing.T) {

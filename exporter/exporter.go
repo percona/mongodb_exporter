@@ -31,6 +31,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/common/promslog"
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 	"go.mongodb.org/mongo-driver/mongo/readpref"
@@ -57,6 +58,10 @@ type Exporter struct {
 // check, packed into one word with the failures since, so a stale failure cannot count.
 type pooledClient struct {
 	*mongo.Client
+
+	// authenticated is whether the client was logged in when it connected, so that its health
+	// check must also confirm the connections still are.
+	authenticated bool
 
 	health atomic.Uint64
 }
@@ -146,6 +151,7 @@ var (
 	errUnexpectedDataType = errors.New("unexpected data type")
 	errConnectPanicked    = errors.New("cannot connect to MongoDB: connect panicked")
 	errClientEvicted      = errors.New("cannot connect to MongoDB: pooled client is being replaced")
+	errClientLoggedOut    = errors.New("pooled client's connections are no longer authenticated")
 )
 
 const (
@@ -354,7 +360,11 @@ func (e *Exporter) getClient(ctx context.Context) (*mongo.Client, error) {
 	}
 
 	if pooled := e.client.Load(); pooled != nil {
-		return e.checkClient(ctx, pooled)
+		client, err := e.checkClient(ctx, pooled)
+		// A logged-out client was dropped; log in again with a new one in this scrape.
+		if !errors.Is(err, errClientLoggedOut) {
+			return client, err
+		}
 	}
 
 	// The connect has its own budget, so scrapes shorter than a connect can still fill the pool.
@@ -486,9 +496,7 @@ func (e *Exporter) checkClient(ctx context.Context, pooled *pooledClient) (*mong
 
 	gen := pooled.generation()
 
-	// PrimaryPreferred, as for mongodb_up: the default primary read preference fails during an
-	// election and would evict a healthy client.
-	err := pooled.Ping(ctx, readpref.PrimaryPreferred())
+	err := pooled.healthCheck(ctx)
 	if err == nil {
 		if !pooled.pass() {
 			// A failing check has claimed eviction and is about to disconnect this client.
@@ -498,15 +506,58 @@ func (e *Exporter) checkClient(ctx context.Context, pooled *pooledClient) (*mong
 		return pooled.Client, nil
 	}
 
-	// A disconnected client is dropped at once; other failures evict once they repeat. A cancelled
-	// scrape (Prometheus hung up) says nothing about the client, so it does not count.
+	// A disconnected or logged-out client is dropped at once; other failures evict once they
+	// repeat. A cancelled scrape (Prometheus hung up) says nothing about the client, so it does
+	// not count.
 	cancelled := errors.Is(ctx.Err(), context.Canceled)
+	permanent := errors.Is(err, mongo.ErrClientDisconnected) || errors.Is(err, errClientLoggedOut)
 
-	if errors.Is(err, mongo.ErrClientDisconnected) || (!cancelled && pooled.fail(gen)) {
+	if permanent || (!cancelled && pooled.fail(gen)) {
 		e.dropClient(ctx, pooled, err)
 	}
 
 	return nil, fmt.Errorf("cannot connect to MongoDB: %w", err)
+}
+
+// healthCheck pings the client and, if it connected logged in, checks it still is: dropping the
+// user, even to re-create it, logs out its open connections, and the driver never logs them in
+// again. ping itself needs no authentication.
+func (p *pooledClient) healthCheck(ctx context.Context) error {
+	if !p.authenticated {
+		// PrimaryPreferred, as for mongodb_up: the default primary read preference fails during
+		// an election and would evict a healthy client.
+		return p.Ping(ctx, readpref.PrimaryPreferred()) //nolint:wrapcheck
+	}
+
+	loggedIn, err := isLoggedIn(ctx, p.Client)
+	if err != nil {
+		return err
+	}
+
+	if !loggedIn {
+		return errClientLoggedOut
+	}
+
+	return nil
+}
+
+// isLoggedIn reports whether the connection that runs connectionStatus is authenticated as anyone.
+func isLoggedIn(ctx context.Context, client *mongo.Client) (bool, error) {
+	var status struct {
+		AuthInfo struct {
+			AuthenticatedUsers []bson.Raw `bson:"authenticatedUsers"`
+		} `bson:"authInfo"`
+	}
+
+	cmd := bson.D{{Key: "connectionStatus", Value: 1}}
+	runOpts := options.RunCmd().SetReadPreference(readpref.PrimaryPreferred())
+
+	err := client.Database("admin").RunCommand(ctx, cmd, runOpts).Decode(&status)
+	if err != nil {
+		return false, fmt.Errorf("cannot get connection status: %w", err)
+	}
+
+	return len(status.AuthInfo.AuthenticatedUsers) > 0, nil
 }
 
 // dropClient removes pooled from the cache and disconnects it in the background.
@@ -597,7 +648,16 @@ func (e *Exporter) buildClient() (_ any, err error) {
 		return nil, err
 	}
 
-	e.client.Store(&pooledClient{Client: newClient})
+	// Checked once here rather than inferred from the options: an arbiter or a deployment without
+	// authentication logs nobody in, and its health check must not expect it.
+	loggedIn, err := isLoggedIn(connectCtx, newClient)
+	if err != nil {
+		// Assume the credentials logged in: guessing wrong only replaces the client sooner.
+		loggedIn = clientOpts.Auth != nil
+		e.logger.Warn("Cannot get MongoDB connection status", "error", err)
+	}
+
+	e.client.Store(&pooledClient{Client: newClient, authenticated: loggedIn})
 
 	return newClient, nil
 }
