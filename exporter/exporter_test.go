@@ -817,6 +817,89 @@ func TestGlobalConnPoolLogsInAgainAfterUserIsRecreated(t *testing.T) {
 	assert.NoError(t, listDatabases(third), "the scrape after the user was re-created got a logged-out client")
 }
 
+// Whether a client logged in is decided from how it connected, not by asking the server afterwards,
+// where a user dropped since the connect would read as a deployment without authentication. The
+// cases clear AuthenticateToAnything, as for credentials without a URI username such as X.509.
+func TestConnectLoggedInIgnoresUserDroppedSinceConnect(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	primary := net.JoinHostPort("127.0.0.1", tu.GetenvDefault("TEST_MONGODB_S2_PRIMARY_PORT", "17004"))
+	arbiter := net.JoinHostPort("127.0.0.1", tu.GetenvDefault("TEST_MONGODB_S2_ARBITER_PORT", "17012"))
+
+	root, err := mongo.Connect(ctx, options.Client().
+		ApplyURI(fmt.Sprintf("mongodb://admin:admin@%s/admin", primary)).SetDirect(true))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Disconnect(context.Background()) })
+
+	const user, password = "connect_logged_in", "connect_logged_in_pwd"
+	admin := root.Database("admin")
+	dropUser := createMonitorUser(t, admin, user, password)
+
+	testCases := []struct {
+		name         string
+		uri          string
+		dropUser     bool
+		wantLoggedIn bool
+	}{
+		{
+			name:         "user dropped since the connect",
+			uri:          fmt.Sprintf("mongodb://%s:%s@%s/admin", user, password, primary),
+			dropUser:     true,
+			wantLoggedIn: true,
+		},
+		{
+			name: "arbiter",
+			uri:  fmt.Sprintf("mongodb://admin:admin@%s/admin", arbiter),
+		},
+		{
+			name: "no credentials",
+			uri:  fmt.Sprintf("mongodb://%s/admin", net.JoinHostPort("127.0.0.1", tu.MongoDBS1PrimaryPort)),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			e := newPooledExporter(t)
+			e.opts.URI = tc.uri
+
+			clientOpts, err := clientOptionsFor(e.opts)
+			require.NoError(t, err)
+			clientOpts.AuthenticateToAnything = nil //nolint:staticcheck // the path without dsn_fix's flag
+
+			client, err := connectWith(ctx, clientOpts)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = client.Disconnect(context.WithoutCancel(ctx)) })
+
+			if tc.dropUser {
+				require.NoError(t, admin.RunCommand(ctx, dropUser).Err())
+			}
+
+			assert.Equal(t, tc.wantLoggedIn, e.connectLoggedIn(ctx, client, clientOpts))
+		})
+	}
+}
+
+// createMonitorUser creates a clusterMonitor user, dropped at cleanup, and returns the command that drops it.
+func createMonitorUser(t *testing.T, admin *mongo.Database, user, password string) bson.D {
+	t.Helper()
+
+	ctx := t.Context()
+	dropUser := bson.D{{Key: "dropUser", Value: user}}
+
+	_ = admin.RunCommand(ctx, dropUser).Err()
+	require.NoError(t, admin.RunCommand(ctx, bson.D{
+		{Key: "createUser", Value: user},
+		{Key: "pwd", Value: password},
+		{Key: "roles", Value: bson.A{"clusterMonitor"}},
+	}).Err())
+	t.Cleanup(func() { _ = admin.RunCommand(context.WithoutCancel(ctx), dropUser).Err() })
+
+	return dropUser
+}
+
 // The pooled client outlives the scrape that built it, since the driver does not retain the
 // context passed to mongo.Connect.
 func TestGlobalConnPoolClientOutlivesCreatingScrape(t *testing.T) {
