@@ -18,11 +18,16 @@ package exporter
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/readpref"
 )
+
+// upProbeTimeout bounds the mongodb_up ping once the scrape's budget is spent.
+// It fits within the --web.timeout-offset slack (1s by default).
+const upProbeTimeout = 500 * time.Millisecond
 
 // This collector is always enabled and collects general MongoDB connectivity status.
 type generalCollector struct {
@@ -41,7 +46,8 @@ func newGeneralCollector(ctx context.Context, client *mongo.Client, nodeType mon
 }
 
 func (d *generalCollector) Describe(ch chan<- *prometheus.Desc) {
-	d.base.Describe(d.ctx, ch, d.collect)
+	// Not gated on the scrape's budget, so mongodb_up is reported even when setup spent it all.
+	d.base.describe(ch, d.collect)
 }
 
 func (d *generalCollector) Collect(ch chan<- prometheus.Metric) {
@@ -58,7 +64,18 @@ func mongodbUpMetric(ctx context.Context, client *mongo.Client, nodeType mongoDB
 	var clusterRole mongoDBNodeType
 
 	if client != nil {
-		if err := client.Ping(ctx, readpref.PrimaryPreferred()); err == nil {
+		// The driver fails a ping on a done context without sending it, so give the probe its own
+		// deadline; 0 then means the server did not answer.
+		probeCtx := ctx
+		if ctx.Err() != nil {
+			var cancel context.CancelFunc
+
+			probeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), upProbeTimeout)
+			defer cancel()
+		}
+
+		err := client.Ping(probeCtx, readpref.PrimaryPreferred())
+		if err == nil {
 			value = 1
 		} else {
 			log.Error("error while checking mongodb connection, mongo_up will be set to 0", "error", err.Error())
