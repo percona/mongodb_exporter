@@ -789,6 +789,8 @@ func TestGlobalConnPoolLogsInAgainAfterUserIsRecreated(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = first.Disconnect(context.Background()) })
 	require.NoError(t, listDatabases(first))
+	// Decided from the connect, not asked afterwards: a user dropped in between must not make it ping-only.
+	require.True(t, e.client.Load().authenticated, "a client that logged in with a username is not checked for it")
 
 	require.NoError(t, admin.RunCommand(ctx, dropUser).Err())
 

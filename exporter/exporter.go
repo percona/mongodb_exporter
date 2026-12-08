@@ -648,18 +648,30 @@ func (e *Exporter) buildClient() (_ any, err error) {
 		return nil, err
 	}
 
-	// Checked once here rather than inferred from the options: an arbiter or a deployment without
-	// authentication logs nobody in, and its health check must not expect it.
-	loggedIn, err := isLoggedIn(connectCtx, newClient)
-	if err != nil {
-		// Assume the credentials logged in: guessing wrong only replaces the client sooner.
-		loggedIn = clientOpts.Auth != nil
-		e.logger.Warn("Cannot get MongoDB connection status", "error", err)
-	}
-
-	e.client.Store(&pooledClient{Client: newClient, authenticated: loggedIn})
+	e.client.Store(&pooledClient{Client: newClient, authenticated: e.connectLoggedIn(connectCtx, newClient, clientOpts)})
 
 	return newClient, nil
+}
+
+// connectLoggedIn reports whether a client that has just connected was logged in. With a username
+// the driver logs in to every server, arbiters included, so the connect proves it: asking the server
+// instead would read a user dropped since then as a deployment without authentication. Otherwise
+// it asks, since an arbiter or a deployment without authentication logs nobody in.
+func (e *Exporter) connectLoggedIn(ctx context.Context, client *mongo.Client, clientOpts *options.ClientOptions) bool {
+	authenticateToAnything := clientOpts.AuthenticateToAnything //nolint:staticcheck // set by dsn_fix for arbiters
+	if clientOpts.Auth != nil && clientOpts.Auth.Username != "" && authenticateToAnything != nil && *authenticateToAnything {
+		return true
+	}
+
+	loggedIn, err := isLoggedIn(ctx, client)
+	if err != nil {
+		e.logger.Warn("Cannot get MongoDB connection status", "error", err)
+
+		// Guessing wrong only replaces the client sooner.
+		return clientOpts.Auth != nil
+	}
+
+	return loggedIn
 }
 
 // clientOptionsFor builds driver options. URI timeouts win over --mongodb.connect-timeout-ms, and
