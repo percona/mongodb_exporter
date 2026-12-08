@@ -51,6 +51,7 @@ type Exporter struct {
 	totalCollectionsCount int
 	// nodeType is the last node type a lookup returned. Guarded by lock.
 	nodeType mongoDBNodeType
+	awsIRSA  *awsIRSAProvider
 }
 
 // pooledClient is the cached client with its health state: a generation, bumped by each passing
@@ -58,7 +59,8 @@ type Exporter struct {
 type pooledClient struct {
 	*mongo.Client
 
-	health atomic.Uint64
+	health         atomic.Uint64
+	credsExpiresAt time.Time
 }
 
 // generation returns the current health-check generation; failures from older ones are stale.
@@ -187,6 +189,7 @@ func New(opts *Opts) *Exporter {
 		opts:                  opts,
 		lock:                  &sync.Mutex{},
 		totalCollectionsCount: -1, // Not calculated yet. waiting the db connection.
+		awsIRSA:               newAWSIRSAProvider(),
 	}
 	// Warm the pool so the first scrape does not pay for the connect. Scrapes retry on failure,
 	// but log it here so a bad URI surfaces at startup.
@@ -350,11 +353,15 @@ func (e *Exporter) makeRegistry(ctx context.Context, client *mongo.Client, topol
 func (e *Exporter) getClient(ctx context.Context) (*mongo.Client, error) {
 	if !e.opts.GlobalConnPool {
 		// Create a new client for every scrape. The caller disconnects it.
-		return connect(ctx, e.opts)
+		return connectWithProvider(ctx, e.opts, e.awsIRSA)
 	}
 
 	if pooled := e.client.Load(); pooled != nil {
-		return e.checkClient(ctx, pooled)
+		if e.awsIRSA != nil && e.awsIRSA.isExpiring(pooled.credsExpiresAt) {
+			e.dropClient(ctx, pooled, errAWSCredentialsExpiring)
+		} else {
+			return e.checkClient(ctx, pooled)
+		}
 	}
 
 	// The connect has its own budget, so scrapes shorter than a connect can still fill the pool.
@@ -576,7 +583,7 @@ func (e *Exporter) buildClient() (_ any, err error) {
 	}()
 
 	// A flight started after an earlier one finished must not replace the live client.
-	if pooled := e.client.Load(); pooled != nil {
+	if pooled := e.client.Load(); pooled != nil && (e.awsIRSA == nil || !e.awsIRSA.isExpiring(pooled.credsExpiresAt)) {
 		return pooled.Client, nil
 	}
 
@@ -589,6 +596,13 @@ func (e *Exporter) buildClient() (_ any, err error) {
 	connectCtx, cancel := context.WithTimeout(context.Background(), boundConnect(clientOpts))
 	defer cancel()
 
+	expiresAt, err := e.awsIRSA.applyCredentials(connectCtx, clientOpts)
+	if err != nil {
+		e.logger.Error("AWS IRSA STS credential resolution failed", "error", err)
+
+		return nil, err
+	}
+
 	newClient, err := connectWith(connectCtx, clientOpts)
 	if err != nil {
 		// Waiting scrapes may have given up already, so log the cause here.
@@ -597,7 +611,7 @@ func (e *Exporter) buildClient() (_ any, err error) {
 		return nil, err
 	}
 
-	e.client.Store(&pooledClient{Client: newClient})
+	e.client.Store(&pooledClient{Client: newClient, credsExpiresAt: expiresAt})
 
 	return newClient, nil
 }
@@ -682,8 +696,16 @@ func disconnectContext(ctx context.Context) (context.Context, context.CancelFunc
 }
 
 func connect(ctx context.Context, opts *Opts) (*mongo.Client, error) {
+	return connectWithProvider(ctx, opts, nil)
+}
+
+func connectWithProvider(ctx context.Context, opts *Opts, awsIRSA *awsIRSAProvider) (*mongo.Client, error) {
 	clientOpts, err := clientOptionsFor(opts)
 	if err != nil {
+		return nil, err
+	}
+
+	if _, err = awsIRSA.applyCredentials(ctx, clientOpts); err != nil {
 		return nil, err
 	}
 
