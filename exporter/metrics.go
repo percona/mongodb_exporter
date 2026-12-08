@@ -20,6 +20,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,9 @@ import (
 
 const (
 	exporterPrefix = "mongodb_"
+
+	// collisionLabel holds the field a series comes from when several fields share its metric name.
+	collisionLabel = "metric_field"
 )
 
 type rawMetric struct {
@@ -312,50 +316,416 @@ func makeMetrics(prefix string, m bson.M, labels map[string]string, compatibleMo
 }
 
 func makeMetricsWithHistograms(prefix string, m bson.M, labels map[string]string, compatibleMode, includeHistograms bool) []prometheus.Metric {
-	var res []prometheus.Metric
+	return makeFamilyMetrics(prefix, []familyMember{{doc: m, labels: labels, path: prefix}}, compatibleMode, includeHistograms)
+}
 
-	if prefix != "" {
-		prefix += "."
+// familyMember is a document whose fields are exported under the metric names of its family.
+type familyMember struct {
+	doc    bson.M
+	labels map[string]string
+	// path is where doc is in the reply; below a colliding field it differs from the family path.
+	path string
+	// collisionPath lists the colliding fields on the way to doc.
+	collisionPath []string
+}
+
+// familyExport exports the documents of one family.
+type familyExport struct {
+	prefix            string
+	colliding         map[exportKey]collisionGroup
+	compatibleMode    bool
+	includeHistograms bool
+	metrics           []prometheus.Metric
+	nextFamilies      map[string][]familyMember
+}
+
+// makeFamilyMetrics exports the documents of the family at path, then the families found under them.
+func makeFamilyMetrics(path string, family []familyMember, compatibleMode, includeHistograms bool) []prometheus.Metric {
+	prefix := withDot(path)
+	e := familyExport{
+		prefix:            prefix,
+		colliding:         familyCollisions(prefix, family, includeHistograms),
+		compatibleMode:    compatibleMode,
+		includeHistograms: includeHistograms,
 	}
 
-	for k, val := range m {
-		nextPrefix := prefix + k
-		if !includeHistograms && isHistogramPath(nextPrefix) {
-			continue
+	for _, member := range family {
+		memberPrefix := prefix
+		if member.path != path {
+			memberPrefix = withDot(member.path)
 		}
 
-		l := make(map[string]string)
-		if label, ok := keyNodesToLabels[prefix]; ok {
-			maps.Copy(l, labels)
-			l[label] = k
-			nextPrefix = prefix + label
-		} else {
-			l = labels
+		for k, val := range member.doc {
+			e.exportField(member, memberPrefix, k, val)
 		}
-		switch v := val.(type) {
-		case bson.M:
-			res = append(res, makeMetricsWithHistograms(nextPrefix, v, l, compatibleMode, includeHistograms)...)
-		case map[string]any:
-			res = append(res, makeMetricsWithHistograms(nextPrefix, v, l, compatibleMode, includeHistograms)...)
-		case primitive.A:
-			res = append(res, processMetricSlice(nextPrefix, v, l, compatibleMode, includeHistograms)...)
-		case []any:
-			if isHistogramBucketSlice(nextPrefix, v) {
-				res = append(res, processHistogramSlice(nextPrefix, v, l, compatibleMode)...)
-			}
-			continue
-		default:
-			res = appendMetricValue(res, prefix, k, v, l, compatibleMode)
-		}
+	}
+
+	res := e.metrics
+	for nextPath, members := range e.nextFamilies {
+		res = append(res, makeFamilyMetrics(nextPath, members, compatibleMode, includeHistograms)...)
 	}
 
 	return res
 }
 
-// Extract maps from arrays. Only some structures like replicasets have arrays of members
-// and each member is represented by a map[string]any.
-func processSlice(prefix string, v []any, commonLabels map[string]string, compatibleMode, includeHistograms bool) []prometheus.Metric {
-	metrics := make([]prometheus.Metric, 0)
+// exportField exports the field k of member, or adds the documents under it to the next families.
+func (e *familyExport) exportField(member familyMember, memberPrefix, k string, val any) {
+	fieldPath := memberPrefix + k
+	if !e.includeHistograms && isHistogramPath(fieldPath) {
+		return
+	}
+
+	name, collisionPath, collided := e.exportedName(member, k, fieldPath, val)
+	nextPath := fieldPath
+	if name != k || memberPrefix != e.prefix {
+		nextPath = e.prefix + name
+	}
+
+	labels := member.labels
+	if label, ok := keyNodesToLabels[e.prefix]; ok {
+		labels = withLabel(labels, label, k)
+		nextPath = e.prefix + label
+		fieldPath = memberPrefix + label
+	}
+
+	seriesPrefix := memberPrefix
+	seriesPath := fieldPath
+	seriesLabels := labels
+	if collided {
+		seriesPrefix = e.prefix
+		seriesPath = nextPath
+		seriesLabels = withLabel(labels, collisionLabel, collisionLabelValue(collisionPath))
+	}
+
+	switch v := val.(type) {
+	case bson.M, map[string]any:
+		doc, _ := asMetricMap(v)
+		e.addMembers(nextPath, familyMember{doc: doc, labels: labels, path: fieldPath, collisionPath: collisionPath})
+	case primitive.A:
+		if isHistogramBucketSlice(fieldPath, v) {
+			e.metrics = append(e.metrics, processHistogramSlice(seriesPath, v, seriesLabels, e.compatibleMode)...)
+
+			return
+		}
+		e.addMembers(nextPath, arrayMembers(v, labels, fieldPath, collisionPath)...)
+	case []any:
+		if isHistogramBucketSlice(fieldPath, v) {
+			e.metrics = append(e.metrics, processHistogramSlice(seriesPath, v, seriesLabels, e.compatibleMode)...)
+		}
+	default:
+		e.metrics = appendMetricValue(e.metrics, seriesPrefix, name, v, seriesLabels, e.compatibleMode)
+	}
+}
+
+// exportedName returns the field the names of k are built from, its collision path, and whether it collided.
+func (e *familyExport) exportedName(member familyMember, k, fieldPath string, val any) (string, []string, bool) {
+	if e.colliding == nil {
+		return k, member.collisionPath, false
+	}
+
+	group, ok := e.colliding[exportKey{name: k, kind: kindOf(fieldPath, val, e.includeHistograms)}]
+	if !ok {
+		return k, member.collisionPath, false
+	}
+
+	collisionPath := member.collisionPath
+	if group.fieldsDiffer {
+		collisionPath = append(slices.Clone(collisionPath), k)
+	}
+
+	return group.canonicalField, collisionPath, true
+}
+
+// addMembers adds members to the family at path.
+func (e *familyExport) addMembers(path string, members ...familyMember) {
+	if len(members) == 0 {
+		return
+	}
+
+	if e.nextFamilies == nil {
+		e.nextFamilies = make(map[string][]familyMember)
+	}
+	e.nextFamilies[path] = append(e.nextFamilies[path], members...)
+}
+
+// fieldKind is what a field exports under its own name.
+type fieldKind int
+
+const (
+	exportsNothing fieldKind = iota
+	exportsMetric
+	exportsSubtree
+	exportsHistogram
+)
+
+// exportKey is a name together with what it exports.
+type exportKey struct {
+	name string
+	kind fieldKind
+}
+
+// kindOf returns what the field at fieldPath holding val exports under its own name, counting every scalar as a metric.
+func kindOf(fieldPath string, val any, includeHistograms bool) fieldKind {
+	if !includeHistograms && isHistogramPath(fieldPath) {
+		return exportsNothing
+	}
+
+	switch v := val.(type) {
+	case bson.M, map[string]any:
+		return exportsSubtree
+	case primitive.A:
+		if isHistogramBucketSlice(fieldPath, v) {
+			return exportsHistogram
+		}
+
+		return exportsSubtree
+	case []any:
+		if isHistogramBucketSlice(fieldPath, v) {
+			return exportsHistogram
+		}
+
+		return exportsNothing
+	default:
+		return exportsMetric
+	}
+}
+
+// collisionGroup is a set of fields of one family that are exported under one name.
+type collisionGroup struct {
+	// canonicalField is the lowest field of the group, which the shared name is built from.
+	canonicalField string
+	// fieldsDiffer is set when the group holds several fields, not one field under documents that collided.
+	fieldsDiffer bool
+}
+
+// fieldSource is a field of the family members that share one collision path.
+type fieldSource struct {
+	pathID int
+	field  string
+}
+
+// familyCollisions maps each field of a family whose name another source shares to the group of that name.
+func familyCollisions(prefix string, family []familyMember, includeHistograms bool) map[exportKey]collisionGroup {
+	_, keysAreLabelValues := keyNodesToLabels[prefix]
+	if keysAreLabelValues || !mayCollide(family) {
+		return nil
+	}
+
+	_, valueKeysAreLabelValues := nodeToPDMetrics[prefix]
+	pathIDs := collisionPathIDs(family)
+	sourcesByName := make(map[exportKey][]fieldSource, len(family[0].doc))
+	for i, member := range family {
+		memberPrefix := withDot(member.path)
+		for k, val := range member.doc {
+			kind := kindOf(memberPrefix+k, val, includeHistograms)
+			if kind == exportsNothing || kind == exportsMetric && valueKeysAreLabelValues {
+				continue
+			}
+
+			name := exportKey{name: emittedName(prefix, k, kind), kind: kind}
+			source := fieldSource{pathID: pathIDs[i], field: k}
+			if sources := sourcesByName[name]; !slices.Contains(sources, source) {
+				sourcesByName[name] = append(sources, source)
+			}
+		}
+	}
+
+	var groups map[exportKey]collisionGroup
+	for name, sources := range sourcesByName {
+		if len(sources) > 1 {
+			groups = addCollisions(groups, name.kind, exportingSources(name.kind, sources, family, pathIDs))
+		}
+	}
+
+	return groups
+}
+
+// emittedName returns the name a field of kind is exported under, or for a document or an array the name its children share.
+func emittedName(prefix, k string, kind fieldKind) string {
+	switch kind {
+	case exportsSubtree:
+		return childName(prefix, k)
+	case exportsHistogram:
+		return prometheusize(prefix + k + ".count")
+	case exportsNothing, exportsMetric:
+	}
+
+	return prometheusize(prefix + k)
+}
+
+// childName returns the metric name of a child of the document k, with x for the child's key.
+func childName(prefix, k string) string {
+	return prometheusize(prefix + k + ".x")
+}
+
+// exportingSources returns the sources of kind that export something: for a metric, a member with their collision path holding a value.
+func exportingSources(kind fieldKind, sources []fieldSource, family []familyMember, pathIDs []int) []fieldSource {
+	if kind != exportsMetric {
+		return sources
+	}
+
+	var exporting []fieldSource
+	for _, source := range sources {
+		for i, member := range family {
+			if pathIDs[i] == source.pathID && exportsValue(member.doc[source.field]) {
+				exporting = append(exporting, source)
+
+				break
+			}
+		}
+	}
+
+	return exporting
+}
+
+// exportsValue reports whether val becomes the value of a metric.
+func exportsValue(val any) bool {
+	f, _ := asFloat64(val)
+
+	return f != nil
+}
+
+// addCollisions adds the fields of sources, which share one name of kind, to groups when they collide.
+func addCollisions(groups map[exportKey]collisionGroup, kind fieldKind, sources []fieldSource) map[exportKey]collisionGroup {
+	var fields []string
+	for _, source := range sources {
+		if !slices.Contains(fields, source.field) {
+			fields = append(fields, source.field)
+		}
+	}
+
+	if len(sources) <= 1 {
+		return groups
+	}
+
+	walkedAsOneFamily := kind == exportsSubtree && len(fields) == 1
+	if walkedAsOneFamily {
+		return groups
+	}
+
+	if groups == nil {
+		groups = make(map[exportKey]collisionGroup, len(fields))
+	}
+	group := collisionGroup{canonicalField: slices.Min(fields), fieldsDiffer: len(fields) > 1}
+	for _, field := range fields {
+		groups[exportKey{name: field, kind: kind}] = group
+	}
+
+	return groups
+}
+
+// mayCollide reports whether two fields of a family can share a name: under documents that collided, or by their keys.
+func mayCollide(family []familyMember) bool {
+	for _, member := range family[1:] {
+		if !slices.Equal(member.collisionPath, family[0].collisionPath) {
+			return true
+		}
+	}
+
+	return keysMayCollide(family)
+}
+
+// collisionPathIDs numbers the members of a family by their collision path.
+func collisionPathIDs(family []familyMember) []int {
+	ids := make([]int, len(family))
+	for i, member := range family {
+		ids[i] = slices.IndexFunc(family[:i+1], func(other familyMember) bool {
+			return slices.Equal(other.collisionPath, member.collisionPath)
+		})
+	}
+
+	return ids
+}
+
+// keysMayCollide reports whether two keys of a family can share a metric name, which needs a dot or the same letter and digit groups.
+func keysMayCollide(family []familyMember) bool {
+	keysByGroups := make(map[uint64]string, len(family[0].doc))
+	for _, member := range family {
+		for k := range member.doc {
+			if strings.Contains(k, ".") {
+				return true
+			}
+
+			groups := alphanumericGroupsHash(k)
+			other, seen := keysByGroups[groups]
+			if seen && other != k {
+				return true
+			}
+			keysByGroups[groups] = k
+		}
+	}
+
+	return false
+}
+
+// alphanumericGroupsHash hashes the letter and digit groups of k, the part of a key that prometheusize keeps.
+func alphanumericGroupsHash(k string) uint64 {
+	const (
+		fnvOffset = 14695981039346656037
+		fnvPrime  = 1099511628211
+	)
+
+	h := uint64(fnvOffset)
+	started, separated := false, false
+	for i := range len(k) {
+		c := k[i]
+		if !isAlphanumeric(c) {
+			separated = started
+
+			continue
+		}
+
+		if separated {
+			h = (h ^ '_') * fnvPrime
+			separated = false
+		}
+		h = (h ^ uint64(c)) * fnvPrime
+		started = true
+	}
+
+	return h
+}
+
+// isAlphanumeric reports whether c is an ASCII letter or digit.
+func isAlphanumeric(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+}
+
+// collisionLabelValue returns the colliding field, or each field of a nested collision quoted.
+func collisionLabelValue(path []string) string {
+	if len(path) == 1 {
+		return path[0]
+	}
+
+	quoted := make([]string, len(path))
+	for i, field := range path {
+		quoted[i] = strconv.Quote(field)
+	}
+
+	return strings.Join(quoted, ".")
+}
+
+// withLabel returns a copy of labels with one more label set.
+func withLabel(labels map[string]string, name, value string) map[string]string {
+	extended := make(map[string]string, len(labels)+1)
+	maps.Copy(extended, labels)
+	extended[name] = value
+
+	return extended
+}
+
+// withDot returns path followed by the dot that joins it with its fields, or nothing for the root.
+func withDot(path string) string {
+	if path == "" {
+		return ""
+	}
+
+	return path + "."
+}
+
+// arrayMembers returns the documents of an array at path, such as replica set members, as members of its family.
+func arrayMembers(v []any, commonLabels map[string]string, path string, collisionPath []string) []familyMember {
+	members := make([]familyMember, 0, len(v))
 	labels := make(map[string]string)
 	maps.Copy(labels, commonLabels)
 
@@ -376,18 +746,10 @@ func processSlice(prefix string, v []any, commonLabels map[string]string, compat
 			labels["member_idx"] = host
 		}
 
-		metrics = append(metrics, makeMetricsWithHistograms(prefix, s, labels, compatibleMode, includeHistograms)...)
+		members = append(members, familyMember{doc: s, labels: maps.Clone(labels), path: path, collisionPath: collisionPath})
 	}
 
-	return metrics
-}
-
-func processMetricSlice(prefix string, v []any, commonLabels map[string]string, compatibleMode, includeHistograms bool) []prometheus.Metric {
-	if isHistogramBucketSlice(prefix, v) {
-		return processHistogramSlice(prefix, v, commonLabels, compatibleMode)
-	}
-
-	return processSlice(prefix, v, commonLabels, compatibleMode, includeHistograms)
+	return members
 }
 
 func appendMetricValue(metrics []prometheus.Metric, prefix, name string, value any, labels map[string]string, compatibleMode bool) []prometheus.Metric {
@@ -404,7 +766,8 @@ func appendMetricValue(metrics []prometheus.Metric, prefix, name string, value a
 	}
 
 	rawMetrics := []*rawMetric{rm}
-	if renamedMetrics := metricRenameAndLabel(rm, specialConversions); renamedMetrics != nil {
+	_, skipConversions := labels[collisionLabel]
+	if renamedMetrics := metricRenameAndLabel(rm, specialConversions); renamedMetrics != nil && !skipConversions {
 		rawMetrics = renamedMetrics
 	}
 
@@ -417,7 +780,7 @@ func appendMetricValue(metrics []prometheus.Metric, prefix, name string, value a
 		}
 
 		metrics = append(metrics, metric)
-		if compatibleMode {
+		if compatibleMode && !skipConversions {
 			metrics = appendCompatibleMetric(metrics, rawMetric)
 		}
 	}
