@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/mongo/options"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -56,12 +57,12 @@ const (
 )
 
 var (
-	errInvalidAWSRegion       = errors.New("invalid AWS region for STS endpoint")
-	errInvalidSTSEndpoint     = errors.New("invalid AWS STS endpoint URL")
-	errEmptyWebIdentityToken  = errors.New("AWS web identity token file is empty")
-	errSTSRequestFailed       = errors.New("AWS STS AssumeRoleWithWebIdentity request failed")
-	errSTSIncompleteCreds     = errors.New("AWS STS response missing temporary credentials")
-	errAWSCredentialsExpiring = errors.New("pooled AWS STS credentials approaching expiration")
+	errInvalidAWSRegion      = errors.New("invalid AWS region for STS endpoint")
+	errInvalidSTSEndpoint    = errors.New("invalid AWS STS endpoint URL")
+	errEmptyWebIdentityToken = errors.New("AWS web identity token file is empty")
+	errSTSRequestFailed      = errors.New("AWS STS AssumeRoleWithWebIdentity request failed")
+	errSTSIncompleteCreds    = errors.New("AWS STS response missing temporary credentials")
+	errAWSCredentialsExpired = errors.New("pooled AWS STS credentials expired")
 )
 
 type awsSTSCredentials struct {
@@ -90,12 +91,13 @@ type stsErrorResponse struct {
 // awsIRSAProvider resolves temporary MONGODB-AWS credentials via regional AWS STS
 // AssumeRoleWithWebIdentity so opt-in regions do not fail against global sts.amazonaws.com.
 type awsIRSAProvider struct {
-	mu         sync.Mutex
-	cached     *awsSTSCredentials
-	httpClient *http.Client
-	now        func() time.Time
-	getenv     func(string) string
-	readFile   func(string) ([]byte, error)
+	mu           sync.Mutex
+	cached       *awsSTSCredentials
+	refreshGroup singleflight.Group
+	httpClient   *http.Client
+	now          func() time.Time
+	getenv       func(string) string
+	readFile     func(string) ([]byte, error)
 }
 
 func newAWSIRSAProvider() *awsIRSAProvider {
@@ -129,6 +131,14 @@ func (p *awsIRSAProvider) isExpiring(expiresAt time.Time) bool {
 	}
 
 	return !expiresAt.After(p.currentTime().Add(awsSTSCredentialRefreshWin))
+}
+
+func (p *awsIRSAProvider) isExpired(expiresAt time.Time) bool {
+	if expiresAt.IsZero() {
+		return false
+	}
+
+	return !p.currentTime().Before(expiresAt)
 }
 
 func (p *awsIRSAProvider) shouldUseRegionalIRSA(clientOpts *options.ClientOptions) (string, string, string, string, bool) {
@@ -246,29 +256,77 @@ func (p *awsIRSAProvider) applyCredentials(ctx context.Context, clientOpts *opti
 		return time.Time{}, nil
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.cached != nil && !p.isExpiring(p.cached.expiration) {
-		injectAWSCredentials(clientOpts, p.cached)
-
-		return p.cached.expiration, nil
-	}
-
 	endpoint, err := awsSTSEndpoint(region, endpointOverride)
 	if err != nil {
 		return time.Time{}, err
 	}
 
-	creds, err := p.assumeRoleWithWebIdentity(ctx, endpoint, tokenFile, roleARN)
+	creds, err := p.resolveCredentials(ctx, endpoint, tokenFile, roleARN)
 	if err != nil {
 		return time.Time{}, err
 	}
 
-	p.cached = creds
 	injectAWSCredentials(clientOpts, creds)
 
 	return creds.expiration, nil
+}
+
+func (p *awsIRSAProvider) resolveCredentials(ctx context.Context, endpoint, tokenFile, roleARN string) (*awsSTSCredentials, error) {
+	p.mu.Lock()
+	cached := p.cached
+	p.mu.Unlock()
+
+	if cached != nil && !p.isExpiring(cached.expiration) {
+		return cached, nil
+	}
+
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("waiting for AWS STS credential refresh: %w", ctx.Err())
+	}
+
+	cacheKey := endpoint + "\x00" + roleARN + "\x00" + tokenFile
+	ch := p.refreshGroup.DoChan(cacheKey, func() (any, error) {
+		return p.refreshCredentials(endpoint, tokenFile, roleARN)
+	})
+
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("waiting for AWS STS credential refresh: %w", ctx.Err())
+		}
+
+		return res.Val.(*awsSTSCredentials), nil //nolint:forcetypeassert
+	case <-ctx.Done():
+		return nil, fmt.Errorf("waiting for AWS STS credential refresh: %w", ctx.Err())
+	}
+}
+
+func (p *awsIRSAProvider) refreshCredentials(endpoint, tokenFile, roleARN string) (*awsSTSCredentials, error) {
+	p.mu.Lock()
+	cached := p.cached
+	p.mu.Unlock()
+
+	if cached != nil && !p.isExpiring(cached.expiration) {
+		return cached, nil
+	}
+
+	refreshCtx, cancel := context.WithTimeout(context.Background(), awsSTSHTTPTimeout)
+	defer cancel()
+
+	creds, err := p.assumeRoleWithWebIdentity(refreshCtx, endpoint, tokenFile, roleARN)
+	if err != nil {
+		return nil, err
+	}
+
+	p.mu.Lock()
+	p.cached = creds
+	p.mu.Unlock()
+
+	return creds, nil
 }
 
 func (p *awsIRSAProvider) assumeRoleWithWebIdentity(

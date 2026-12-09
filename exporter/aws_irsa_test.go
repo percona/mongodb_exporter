@@ -16,11 +16,13 @@
 package exporter
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -238,29 +240,32 @@ func TestAWSIRSAProviderAssumeRoleAndErrorHandling(t *testing.T) {
 func TestAWSIRSAProviderCachingRotationAndPoolExpiry(t *testing.T) {
 	t.Parallel()
 
+	var clkNano atomic.Int64
 	clk := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	clkNano.Store(clk.UnixNano())
 	tokenPath := filepath.Join(t.TempDir(), "token")
 	require.NoError(t, os.WriteFile(tokenPath, []byte("jwt-v1"), 0o600))
 
 	var calls atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
+		nowTime := time.Unix(0, clkNano.Load()).UTC()
 		require.NoError(t, r.ParseForm())
 		if n == 1 {
 			assert.Equal(t, "jwt-v1", r.FormValue("WebIdentityToken"))
-			_, _ = w.Write([]byte(stsSuccessXML("AK1", "SK1", "TOK1", clk.Add(time.Hour))))
+			_, _ = w.Write([]byte(stsSuccessXML("AK1", "SK1", "TOK1", nowTime.Add(time.Hour))))
 
 			return
 		}
 
 		assert.Equal(t, "jwt-v2", r.FormValue("WebIdentityToken"))
-		_, _ = w.Write([]byte(stsSuccessXML("AK2", "SK2", "TOK2", clk.Add(time.Hour))))
+		_, _ = w.Write([]byte(stsSuccessXML("AK2", "SK2", "TOK2", nowTime.Add(time.Hour))))
 	}))
 	defer srv.Close()
 
 	p := &awsIRSAProvider{
 		httpClient: srv.Client(),
-		now:        func() time.Time { return clk },
+		now:        func() time.Time { return time.Unix(0, clkNano.Load()).UTC() },
 		readFile:   os.ReadFile,
 		getenv: testEnvLookup(map[string]string{
 			"AWS_WEB_IDENTITY_TOKEN_FILE": tokenPath,
@@ -279,6 +284,7 @@ func TestAWSIRSAProviderCachingRotationAndPoolExpiry(t *testing.T) {
 
 	// Second call within valid lifetime reuses cache without calling STS again.
 	clk = clk.Add(30 * time.Minute)
+	clkNano.Store(clk.UnixNano())
 	opts2 := options.Client().SetAuth(options.Credential{AuthMechanism: "MONGODB-AWS"})
 	_, err = p.applyCredentials(t.Context(), opts2)
 	require.NoError(t, err)
@@ -288,7 +294,9 @@ func TestAWSIRSAProviderCachingRotationAndPoolExpiry(t *testing.T) {
 	// Advance into 5-minute refresh window after EKS rotates JWT on disk -> fetches fresh STS creds.
 	require.NoError(t, os.WriteFile(tokenPath, []byte("jwt-v2"), 0o600))
 	clk = exp1.Add(-4 * time.Minute)
+	clkNano.Store(clk.UnixNano())
 	assert.True(t, p.isExpiring(exp1))
+	assert.False(t, p.isExpired(exp1))
 	opts3 := options.Client().SetAuth(options.Credential{AuthMechanism: "MONGODB-AWS"})
 	_, err = p.applyCredentials(t.Context(), opts3)
 	require.NoError(t, err)
@@ -296,19 +304,223 @@ func TestAWSIRSAProviderCachingRotationAndPoolExpiry(t *testing.T) {
 	assert.Equal(t, "AK2", opts3.Auth.Username)
 	assert.Equal(t, "TOK2", opts3.Auth.AuthMechanismProperties[awsSessionTokenProperty])
 
-	// Verify pooledClient nearing credential expiry is evicted by Exporter.getClient before Ping reuse.
+	// Verify expired pooledClient is evicted by Exporter.getClient before Ping reuse.
 	staleClient, err := mongo.Connect(t.Context(), options.Client().ApplyURI("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50"))
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = staleClient.Disconnect(context.Background()) })
 
 	expObj := &Exporter{
 		logger:  promslog.New(&promslog.Config{}),
 		opts:    &Opts{URI: "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50", GlobalConnPool: true, DirectConnect: true},
 		awsIRSA: p,
 	}
-	stalePooled := &pooledClient{Client: staleClient, credsExpiresAt: clk.Add(2 * time.Minute)}
+	stalePooled := &pooledClient{Client: staleClient, credsExpiresAt: clk.Add(-time.Second)}
 	expObj.client.Store(stalePooled)
 
 	_, err = expObj.getClient(t.Context())
 	require.Error(t, err)
 	assert.NotSame(t, stalePooled, expObj.client.Load())
+}
+
+func TestAWSIRSAProviderConcurrentRefreshContextCancel(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenPath, []byte("jwt-slow"), 0o600))
+
+	stsStarted := make(chan struct{})
+	unblockSTS := make(chan struct{})
+	var startOnce sync.Once
+	var calls atomic.Int32
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		startOnce.Do(func() { close(stsStarted) })
+		<-unblockSTS
+		_, _ = w.Write([]byte(stsSuccessXML("AK1", "SK1", "TOK1", now.Add(time.Hour))))
+	}))
+	defer srv.Close()
+
+	p := &awsIRSAProvider{
+		httpClient: srv.Client(),
+		now:        func() time.Time { return now },
+		readFile:   os.ReadFile,
+		getenv: testEnvLookup(map[string]string{
+			"AWS_WEB_IDENTITY_TOKEN_FILE": tokenPath,
+			"AWS_ROLE_ARN":                "arn:aws:iam::123456789012:role/atlas-reader",
+			"AWS_REGION":                  "ap-east-1",
+			"AWS_ENDPOINT_URL_STS":        srv.URL,
+		}),
+	}
+
+	type applyResult struct {
+		exp time.Time
+		err error
+	}
+
+	opts1 := options.Client().SetAuth(options.Credential{AuthMechanism: "MONGODB-AWS"})
+	resCh := make(chan applyResult, 1)
+	go func() {
+		exp, err := p.applyCredentials(t.Context(), opts1)
+		resCh <- applyResult{exp: exp, err: err}
+	}()
+
+	<-stsStarted
+
+	// Short-deadline waiter gives up promptly while shared STS call remains in flight.
+	shortCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+
+	opts2 := options.Client().SetAuth(options.Credential{AuthMechanism: "MONGODB-AWS"})
+	_, err := p.applyCredentials(shortCtx, opts2)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Empty(t, opts2.Auth.Username)
+	assert.Equal(t, int32(1), calls.Load())
+
+	// Unblock STS call and verify first caller succeeds and populates cache for later callers.
+	close(unblockSTS)
+	r1 := <-resCh
+	require.NoError(t, r1.err)
+	assert.Equal(t, now.Add(time.Hour), r1.exp)
+	assert.Equal(t, "AK1", opts1.Auth.Username)
+	assert.Equal(t, "TOK1", opts1.Auth.AuthMechanismProperties[awsSessionTokenProperty])
+
+	opts3 := options.Client().SetAuth(options.Credential{AuthMechanism: "MONGODB-AWS"})
+	exp3, err := p.applyCredentials(t.Context(), opts3)
+	require.NoError(t, err)
+	assert.Equal(t, now.Add(time.Hour), exp3)
+	assert.Equal(t, "AK1", opts3.Auth.Username)
+	assert.Equal(t, "TOK1", opts3.Auth.AuthMechanismProperties[awsSessionTokenProperty])
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+func TestAWSIRSAPooledClientExpiringVsExpiredRefresh(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenPath, []byte("jwt-pool"), 0o600))
+
+	var returnSTSErr atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if returnSTSErr.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`<ErrorResponse><Error><Code>InternalFailure</Code><Message>boom</Message></Error></ErrorResponse>`))
+
+			return
+		}
+
+		_, _ = w.Write([]byte(stsSuccessXML("AK_NEW", "SK_NEW", "TOK_NEW", now.Add(time.Hour))))
+	}))
+	defer srv.Close()
+
+	p := &awsIRSAProvider{
+		httpClient: srv.Client(),
+		now:        func() time.Time { return now },
+		readFile:   os.ReadFile,
+		getenv: testEnvLookup(map[string]string{
+			"AWS_WEB_IDENTITY_TOKEN_FILE": tokenPath,
+			"AWS_ROLE_ARN":                "arn:aws:iam::123456789012:role/atlas-reader",
+			"AWS_REGION":                  "ap-east-1",
+			"AWS_ENDPOINT_URL_STS":        srv.URL,
+		}),
+	}
+
+	assert.False(t, p.isExpiring(now.Add(10*time.Minute)))
+	assert.False(t, p.isExpired(now.Add(10*time.Minute)))
+	assert.True(t, p.isExpiring(now.Add(5*time.Minute)))
+	assert.False(t, p.isExpired(now.Add(5*time.Minute)))
+	assert.True(t, p.isExpiring(now.Add(2*time.Minute)))
+	assert.False(t, p.isExpired(now.Add(2*time.Minute)))
+	assert.True(t, p.isExpired(now))
+	assert.True(t, p.isExpired(now.Add(-time.Second)))
+
+	dummyOpts := options.Client().ApplyURI("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50")
+	expiringClient, err := mongo.Connect(t.Context(), dummyOpts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = expiringClient.Disconnect(context.Background()) })
+
+	freshClient, err := mongo.Connect(t.Context(), dummyOpts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = freshClient.Disconnect(context.Background()) })
+
+	rebuiltClient, err := mongo.Connect(t.Context(), dummyOpts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rebuiltClient.Disconnect(context.Background()) })
+
+	expiringPooled := &pooledClient{Client: expiringClient, credsExpiresAt: now.Add(2 * time.Minute)}
+
+	var nextConnectFn atomic.Pointer[func(context.Context, *options.ClientOptions) (*mongo.Client, error)]
+	expObj := &Exporter{
+		logger:  promslog.New(&promslog.Config{}),
+		opts:    &Opts{URI: "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50&authMechanism=MONGODB-AWS", GlobalConnPool: true, DirectConnect: true},
+		awsIRSA: p,
+		connectFn: func(ctx context.Context, co *options.ClientOptions) (*mongo.Client, error) {
+			fn := nextConnectFn.Load()
+			if fn != nil {
+				return (*fn)(ctx, co)
+			}
+
+			return nil, assert.AnError
+		},
+	}
+	expObj.client.Store(expiringPooled)
+
+	// 1) Failed STS refresh preserves unexpired expiringPooled.
+	returnSTSErr.Store(true)
+	expObj.refreshPooledClient(expiringPooled)
+	assert.Same(t, expiringPooled, expObj.client.Load())
+
+	// 2) Failed connect during getClient's async refresh also keeps expiringPooled cached.
+	returnSTSErr.Store(false)
+	refreshDone := make(chan struct{}, 1)
+	failDial := func(_ context.Context, _ *options.ClientOptions) (*mongo.Client, error) {
+		select {
+		case refreshDone <- struct{}{}:
+		default:
+		}
+
+		return nil, assert.AnError
+	}
+	nextConnectFn.Store(&failDial)
+
+	_, pingErr := expObj.getClient(t.Context())
+	require.Error(t, pingErr) // unreachable local port 1 fails ping
+	<-refreshDone
+	assert.Same(t, expiringPooled, expObj.client.Load())
+
+	// 3) Successful refresh builds & swaps replacement atomically with fresh expiration.
+	p.mu.Lock()
+	p.cached = nil
+	p.mu.Unlock()
+	expiringPooled.health.Store(0)
+
+	succeedDial := func(_ context.Context, co *options.ClientOptions) (*mongo.Client, error) {
+		assert.Equal(t, "AK_NEW", co.Auth.Username)
+		assert.Equal(t, "TOK_NEW", co.Auth.AuthMechanismProperties[awsSessionTokenProperty])
+
+		return freshClient, nil
+	}
+	nextConnectFn.Store(&succeedDial)
+
+	expObj.refreshPooledClient(expiringPooled)
+	swapped := expObj.client.Load()
+	require.NotNil(t, swapped)
+	assert.NotSame(t, expiringPooled, swapped)
+	assert.Same(t, freshClient, swapped.Client)
+	assert.Equal(t, now.Add(time.Hour), swapped.credsExpiresAt)
+
+	// 4) Expired client is dropped and synchronously rebuilt in getClient.
+	expiredPooled := &pooledClient{Client: expiringClient, credsExpiresAt: now.Add(-time.Second)}
+	expObj.client.Store(expiredPooled)
+	rebuildDial := func(_ context.Context, _ *options.ClientOptions) (*mongo.Client, error) {
+		return rebuiltClient, nil
+	}
+	nextConnectFn.Store(&rebuildDial)
+
+	got, err := expObj.getClient(t.Context())
+	require.NoError(t, err)
+	assert.Same(t, rebuiltClient, got)
+	assert.Same(t, rebuiltClient, expObj.client.Load().Client)
 }

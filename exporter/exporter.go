@@ -50,8 +50,9 @@ type Exporter struct {
 	lock                  *sync.Mutex
 	totalCollectionsCount int
 	// nodeType is the last node type a lookup returned. Guarded by lock.
-	nodeType mongoDBNodeType
-	awsIRSA  *awsIRSAProvider
+	nodeType  mongoDBNodeType
+	awsIRSA   *awsIRSAProvider
+	connectFn func(context.Context, *options.ClientOptions) (*mongo.Client, error)
 }
 
 // pooledClient is the cached client with its health state: a generation, bumped by each passing
@@ -357,9 +358,14 @@ func (e *Exporter) getClient(ctx context.Context) (*mongo.Client, error) {
 	}
 
 	if pooled := e.client.Load(); pooled != nil {
-		if e.awsIRSA != nil && e.awsIRSA.isExpiring(pooled.credsExpiresAt) {
-			e.dropClient(ctx, pooled, errAWSCredentialsExpiring)
-		} else {
+		switch {
+		case e.awsIRSA != nil && e.awsIRSA.isExpired(pooled.credsExpiresAt):
+			e.dropClient(ctx, pooled, errAWSCredentialsExpired)
+		case e.awsIRSA != nil && e.awsIRSA.isExpiring(pooled.credsExpiresAt):
+			go e.refreshPooledClient(pooled)
+
+			return e.checkClient(ctx, pooled)
+		default:
 			return e.checkClient(ctx, pooled)
 		}
 	}
@@ -573,6 +579,49 @@ func GetRequestOpts(filters []string, defaultOpts *Opts) Opts {
 	return requestOpts
 }
 
+func (e *Exporter) dialMongo(ctx context.Context, clientOpts *options.ClientOptions) (*mongo.Client, error) {
+	if e.connectFn != nil {
+		return e.connectFn(ctx, clientOpts)
+	}
+
+	return connectWith(ctx, clientOpts)
+}
+
+// refreshPooledClient builds and pings a replacement pooled client before swapping out old,
+// leaving old cached and usable if credential resolution or connect fails.
+func (e *Exporter) refreshPooledClient(old *pooledClient) {
+	if e.client.Load() != old {
+		return
+	}
+
+	_, _, _ = e.clientGroup.Do("", e.buildClient)
+}
+
+func (e *Exporter) swapPooledClient(prev, next *pooledClient) (*mongo.Client, error) {
+	if prev != nil && e.client.CompareAndSwap(prev, next) {
+		go func() {
+			err := disconnectClient(context.Background(), prev.Client)
+			if err != nil {
+				e.logger.Debug("Replaced MongoDB client did not disconnect cleanly", "error", err)
+			}
+		}()
+
+		return next.Client, nil
+	}
+
+	if e.client.CompareAndSwap(nil, next) {
+		return next.Client, nil
+	}
+
+	go func() { _ = disconnectClient(context.Background(), next.Client) }()
+
+	if current := e.client.Load(); current != nil {
+		return current.Client, nil
+	}
+
+	return nil, errClientEvicted
+}
+
 // buildClient connects and caches the pooled client. It runs as a singleflight flight.
 func (e *Exporter) buildClient() (_ any, err error) {
 	// singleflight re-panics on a goroutine nothing recovers, which would crash the process.
@@ -583,8 +632,9 @@ func (e *Exporter) buildClient() (_ any, err error) {
 	}()
 
 	// A flight started after an earlier one finished must not replace the live client.
-	if pooled := e.client.Load(); pooled != nil && (e.awsIRSA == nil || !e.awsIRSA.isExpiring(pooled.credsExpiresAt)) {
-		return pooled.Client, nil
+	prev := e.client.Load()
+	if prev != nil && (e.awsIRSA == nil || !e.awsIRSA.isExpiring(prev.credsExpiresAt)) {
+		return prev.Client, nil
 	}
 
 	// Resolved inside the flight: mongodb+srv:// lookups take no context and would block a scrape.
@@ -603,7 +653,7 @@ func (e *Exporter) buildClient() (_ any, err error) {
 		return nil, err
 	}
 
-	newClient, err := connectWith(connectCtx, clientOpts)
+	newClient, err := e.dialMongo(connectCtx, clientOpts)
 	if err != nil {
 		// Waiting scrapes may have given up already, so log the cause here.
 		e.logger.Error("MongoDB connect attempt failed", "error", err)
@@ -611,9 +661,7 @@ func (e *Exporter) buildClient() (_ any, err error) {
 		return nil, err
 	}
 
-	e.client.Store(&pooledClient{Client: newClient, credsExpiresAt: expiresAt})
-
-	return newClient, nil
+	return e.swapPooledClient(prev, &pooledClient{Client: newClient, credsExpiresAt: expiresAt})
 }
 
 // clientOptionsFor builds driver options. URI timeouts win over --mongodb.connect-timeout-ms, and
