@@ -22,11 +22,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -605,18 +608,30 @@ func TestAWSIRSAPooledClientDrainsActiveScrapesBeforeDisconnect(t *testing.T) {
 	require.NoError(t, err)
 	assert.Same(t, prevClient, got1)
 
+	pooledRefState := func(pc *pooledClient) (int, bool) {
+		pc.mu.Lock()
+		defer pc.mu.Unlock()
+
+		return pc.refs, pc.retired
+	}
+
 	prevPooled := expObj.client.Load()
 	require.NotNil(t, prevPooled)
-	assert.Equal(t, int64(1), prevPooled.refs.Load())
+	refs, retired := pooledRefState(prevPooled)
+	assert.Equal(t, 1, refs)
+	assert.False(t, retired)
 
 	// Refresh swaps in nextClient while Scrape 1 is still active; prevClient must NOT disconnect yet.
 	expObj.refreshPooledClient(prevPooled)
 	swapped := expObj.client.Load()
 	require.NotNil(t, swapped)
 	assert.Same(t, nextClient, swapped.Client)
-	assert.True(t, prevPooled.retired.Load())
-	assert.False(t, prevPooled.tryAcquire(expObj.logger))
-	assert.Equal(t, int64(1), prevPooled.refs.Load())
+	refs, retired = pooledRefState(prevPooled)
+	assert.True(t, retired)
+	assert.Equal(t, 1, refs)
+	assert.False(t, prevPooled.tryAcquire())
+	refs, _ = pooledRefState(prevPooled)
+	assert.Equal(t, 1, refs)
 
 	select {
 	case <-prevDisconnected:
@@ -626,8 +641,9 @@ func TestAWSIRSAPooledClientDrainsActiveScrapesBeforeDisconnect(t *testing.T) {
 	assert.Equal(t, int32(0), prevDiscCalls.Load())
 
 	// New scrapes can immediately borrow the replacement nextClient while old one drains.
-	require.True(t, swapped.tryAcquire(expObj.logger))
-	assert.Equal(t, int64(1), swapped.refs.Load())
+	require.True(t, swapped.tryAcquire())
+	refs, _ = pooledRefState(swapped)
+	assert.Equal(t, 1, refs)
 
 	// Releasing Scrape 1 drains prevPooled to 0 refs and triggers exactly one async disconnect.
 	release1()
@@ -639,7 +655,8 @@ func TestAWSIRSAPooledClientDrainsActiveScrapesBeforeDisconnect(t *testing.T) {
 	// Verify dropClient also waits for active borrows on swapped before disconnecting nextClient.
 	expObj.dropClient(swapped, errAWSCredentialsExpired)
 	assert.Nil(t, expObj.client.Load())
-	assert.True(t, swapped.retired.Load())
+	_, swappedRetired := pooledRefState(swapped)
+	assert.True(t, swappedRetired)
 
 	select {
 	case <-nextDisconnected:
@@ -651,4 +668,103 @@ func TestAWSIRSAPooledClientDrainsActiveScrapesBeforeDisconnect(t *testing.T) {
 	swapped.release(expObj.logger)
 	<-nextDisconnected
 	assert.Equal(t, int32(1), nextDiscCalls.Load())
+}
+
+type preWriteAssertRecorder struct {
+	*httptest.ResponseRecorder
+	onWrite func()
+}
+
+func (r *preWriteAssertRecorder) Write(p []byte) (int, error) {
+	if r.onWrite != nil {
+		r.onWrite()
+	}
+
+	return r.ResponseRecorder.Write(p)
+}
+
+func TestAWSIRSAPooledClientConcurrentRefcountAndGatherRelease(t *testing.T) {
+	t.Parallel()
+
+	dummyClient, err := mongo.Connect(t.Context(), options.Client().ApplyURI("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dummyClient.Disconnect(context.Background()) })
+
+	var activeBorrowers atomic.Int64
+	var disconnectCalls atomic.Int32
+	var prematureDisconnect atomic.Bool
+	disconnected := make(chan struct{})
+	var discOnce sync.Once
+
+	pc := &pooledClient{
+		Client: dummyClient,
+		disconnectFn: func(_ context.Context, _ *mongo.Client) error {
+			if activeBorrowers.Load() != 0 {
+				prematureDisconnect.Store(true)
+			}
+			disconnectCalls.Add(1)
+			discOnce.Do(func() { close(disconnected) })
+
+			return nil
+		},
+	}
+
+	logger := promslog.NewNopLogger()
+	const workers = 16
+	const iters = 60
+
+	var wg sync.WaitGroup
+	wg.Add(workers + 1)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range iters {
+				if !pc.tryAcquire() {
+					return
+				}
+				activeBorrowers.Add(1)
+				runtime.Gosched()
+				activeBorrowers.Add(-1)
+				pc.release(logger)
+			}
+		}()
+	}
+
+	go func() {
+		defer wg.Done()
+		runtime.Gosched()
+		pc.retire(logger)
+	}()
+
+	wg.Wait()
+	<-disconnected
+	assert.False(t, prematureDisconnect.Load())
+	assert.Equal(t, int32(1), disconnectCalls.Load())
+
+	// Verify wrapGathererWithRelease invokes releaseAll before HTTP response bytes are written.
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(prometheus.NewGauge(prometheus.GaugeOpts{Name: "test_drain_up", Help: "test metric"}))
+	var released atomic.Bool
+	var releasedBeforeWrite atomic.Bool
+	var releaseOnce sync.Once
+	releaseAll := func() {
+		releaseOnce.Do(func() { released.Store(true) })
+	}
+
+	rec := &preWriteAssertRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		onWrite: func() {
+			if released.Load() {
+				releasedBeforeWrite.Store(true)
+			}
+		},
+	}
+
+	h := promhttp.HandlerFor(wrapGathererWithRelease(prometheus.Gatherers{reg}, releaseAll), promhttp.HandlerOpts{})
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	h.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.True(t, released.Load())
+	assert.True(t, releasedBeforeWrite.Load())
 }

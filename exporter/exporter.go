@@ -63,35 +63,47 @@ type pooledClient struct {
 
 	health         atomic.Uint64
 	credsExpiresAt time.Time
-	refs           atomic.Int64
-	retired        atomic.Bool
+	mu             sync.Mutex
+	refs           int
+	retired        bool
 	disconnectOnce sync.Once
 	disconnectFn   func(context.Context, *mongo.Client) error
 }
 
 // tryAcquire borrows p if it has not been retired yet.
-func (p *pooledClient) tryAcquire(logger *slog.Logger) bool {
-	p.refs.Add(1)
-	if p.retired.Load() {
-		p.release(logger)
+func (p *pooledClient) tryAcquire() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
+	if p.retired {
 		return false
 	}
+
+	p.refs++
 
 	return true
 }
 
 // release returns an active borrow and disconnects p once retired and drained.
 func (p *pooledClient) release(logger *slog.Logger) {
-	if p.refs.Add(-1) == 0 && p.retired.Load() {
+	p.mu.Lock()
+	p.refs--
+	shouldDisconnect := p.refs == 0 && p.retired
+	p.mu.Unlock()
+
+	if shouldDisconnect {
 		p.disconnectAsync(logger)
 	}
 }
 
 // retire marks p ineligible for new borrows and disconnects it once active borrows drain.
 func (p *pooledClient) retire(logger *slog.Logger) {
-	p.retired.Store(true)
-	if p.refs.Load() == 0 {
+	p.mu.Lock()
+	p.retired = true
+	shouldDisconnect := p.refs == 0
+	p.mu.Unlock()
+
+	if shouldDisconnect {
 		p.disconnectAsync(logger)
 	}
 }
@@ -440,7 +452,7 @@ func (e *Exporter) acquirePooledClient(ctx context.Context) (*mongo.Client, func
 		return nil, noopRelease, false, nil
 	}
 
-	if !pooled.tryAcquire(e.logger) {
+	if !pooled.tryAcquire() {
 		return nil, noopRelease, false, nil
 	}
 
@@ -476,7 +488,7 @@ func (e *Exporter) buildAndAcquireClient(ctx context.Context) (*mongo.Client, fu
 		}
 
 		pooled := res.Val.(*pooledClient) //nolint:forcetypeassert
-		if !pooled.tryAcquire(e.logger) {
+		if !pooled.tryAcquire() {
 			return nil, noopRelease, errClientEvicted
 		}
 
