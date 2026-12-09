@@ -60,8 +60,6 @@ func newTestLogger(buf *bytes.Buffer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
-// TestHTTPErrorLoggerClosedConnection checks that a client closing the connection
-// produces one log line per request instead of one per metric family (issue #632).
 func TestHTTPErrorLoggerClosedConnection(t *testing.T) {
 	t.Parallel()
 
