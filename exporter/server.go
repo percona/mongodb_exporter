@@ -127,7 +127,8 @@ func OverallTargetsHandler(exporters []*Exporter, logger *slog.Logger) http.Hand
 
 			requestOpts := GetRequestOpts(filters, e.opts)
 
-			client, err := e.getClient(ctx)
+			client, releaseClient, err := e.acquireClient(ctx)
+			defer releaseClient()
 			if err != nil {
 				e.logger.Error("Cannot connect to MongoDB", "error", err)
 			}
