@@ -25,7 +25,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// encodingErrorMsg is the message promhttp logs when writing a metric family to the response fails.
 const encodingErrorMsg = "error encoding and sending metric family"
 
 // httpErrorLogger is a wrapper around slog.Logger that can log promhttp errors (by implementing a Println method).
@@ -70,10 +69,7 @@ func (h *httpErrorLogger) Println(v ...any) {
 	h.logger.Error(fmt.Sprint(v...))
 }
 
-// logEncodingError logs only the first encoding error of a request.
-// When the client closes the connection (for example, after a scrape or probe timeout),
-// promhttp keeps trying to write every remaining metric family and each write fails
-// with the same error, so logging all of them floods the log.
+// logEncodingError logs only the first encoding error per request, as a closed connection fails every remaining write.
 func (h *httpErrorLogger) logEncodingError(err error) {
 	h.mu.Lock()
 	h.encodingErrorCount++
@@ -86,7 +82,7 @@ func (h *httpErrorLogger) logEncodingError(err error) {
 	}
 }
 
-// logSuppressedErrors logs how many encoding errors were not logged. Call it after the response has been written.
+// logSuppressedErrors must be called after ServeHTTP returns.
 func (h *httpErrorLogger) logSuppressedErrors() {
 	h.mu.Lock()
 	suppressed := h.encodingErrorCount - 1
