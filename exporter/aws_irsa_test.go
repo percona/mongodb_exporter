@@ -524,3 +524,131 @@ func TestAWSIRSAPooledClientExpiringVsExpiredRefresh(t *testing.T) {
 	assert.Same(t, rebuiltClient, got)
 	assert.Same(t, rebuiltClient, expObj.client.Load().Client)
 }
+
+func TestAWSIRSAPooledClientDrainsActiveScrapesBeforeDisconnect(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenPath, []byte("jwt-drain"), 0o600))
+
+	var stsCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := stsCalls.Add(1)
+		if n == 1 {
+			_, _ = w.Write([]byte(stsSuccessXML("AK_OLD", "SK_OLD", "TOK_OLD", now.Add(2*time.Minute))))
+
+			return
+		}
+
+		_, _ = w.Write([]byte(stsSuccessXML("AK_FRESH", "SK_FRESH", "TOK_FRESH", now.Add(time.Hour))))
+	}))
+	defer srv.Close()
+
+	p := &awsIRSAProvider{
+		httpClient: srv.Client(),
+		now:        func() time.Time { return now },
+		readFile:   os.ReadFile,
+		getenv: testEnvLookup(map[string]string{
+			"AWS_WEB_IDENTITY_TOKEN_FILE": tokenPath,
+			"AWS_ROLE_ARN":                "arn:aws:iam::123456789012:role/atlas-reader",
+			"AWS_REGION":                  "ap-east-1",
+			"AWS_ENDPOINT_URL_STS":        srv.URL,
+		}),
+	}
+
+	dummyOpts := options.Client().ApplyURI("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50")
+	prevClient, err := mongo.Connect(t.Context(), dummyOpts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = prevClient.Disconnect(context.Background()) })
+
+	nextClient, err := mongo.Connect(t.Context(), dummyOpts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = nextClient.Disconnect(context.Background()) })
+
+	var connectCalls atomic.Int32
+	var prevDiscCalls atomic.Int32
+	var nextDiscCalls atomic.Int32
+	prevDisconnected := make(chan struct{})
+	nextDisconnected := make(chan struct{})
+	var prevOnce sync.Once
+	var nextOnce sync.Once
+
+	expObj := &Exporter{
+		logger:  promslog.New(&promslog.Config{}),
+		opts:    &Opts{URI: "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50&authMechanism=MONGODB-AWS", GlobalConnPool: true, DirectConnect: true},
+		awsIRSA: p,
+		connectFn: func(_ context.Context, _ *options.ClientOptions) (*mongo.Client, error) {
+			if connectCalls.Add(1) == 1 {
+				return prevClient, nil
+			}
+
+			return nextClient, nil
+		},
+		disconnectFn: func(ctx context.Context, c *mongo.Client) error {
+			err := disconnectClient(ctx, c)
+			switch c {
+			case prevClient:
+				prevDiscCalls.Add(1)
+				prevOnce.Do(func() { close(prevDisconnected) })
+			case nextClient:
+				nextDiscCalls.Add(1)
+				nextOnce.Do(func() { close(nextDisconnected) })
+			}
+
+			return err
+		},
+	}
+
+	// Scrape 1 builds and acquires prevClient (held open across replacement).
+	got1, release1, err := expObj.acquireClient(t.Context())
+	require.NoError(t, err)
+	assert.Same(t, prevClient, got1)
+
+	prevPooled := expObj.client.Load()
+	require.NotNil(t, prevPooled)
+	assert.Equal(t, int64(1), prevPooled.refs.Load())
+
+	// Refresh swaps in nextClient while Scrape 1 is still active; prevClient must NOT disconnect yet.
+	expObj.refreshPooledClient(prevPooled)
+	swapped := expObj.client.Load()
+	require.NotNil(t, swapped)
+	assert.Same(t, nextClient, swapped.Client)
+	assert.True(t, prevPooled.retired.Load())
+	assert.False(t, prevPooled.tryAcquire(expObj.logger))
+	assert.Equal(t, int64(1), prevPooled.refs.Load())
+
+	select {
+	case <-prevDisconnected:
+		t.Fatal("prevClient disconnected before active scrape released its borrow")
+	case <-time.After(30 * time.Millisecond):
+	}
+	assert.Equal(t, int32(0), prevDiscCalls.Load())
+
+	// New scrapes can immediately borrow the replacement nextClient while old one drains.
+	require.True(t, swapped.tryAcquire(expObj.logger))
+	assert.Equal(t, int64(1), swapped.refs.Load())
+
+	// Releasing Scrape 1 drains prevPooled to 0 refs and triggers exactly one async disconnect.
+	release1()
+	<-prevDisconnected
+	assert.Equal(t, int32(1), prevDiscCalls.Load())
+	prevPooled.retire(expObj.logger)
+	assert.Equal(t, int32(1), prevDiscCalls.Load())
+
+	// Verify dropClient also waits for active borrows on swapped before disconnecting nextClient.
+	expObj.dropClient(swapped, errAWSCredentialsExpired)
+	assert.Nil(t, expObj.client.Load())
+	assert.True(t, swapped.retired.Load())
+
+	select {
+	case <-nextDisconnected:
+		t.Fatal("nextClient disconnected before active borrow released after dropClient")
+	case <-time.After(30 * time.Millisecond):
+	}
+	assert.Equal(t, int32(0), nextDiscCalls.Load())
+
+	swapped.release(expObj.logger)
+	<-nextDisconnected
+	assert.Equal(t, int32(1), nextDiscCalls.Load())
+}
