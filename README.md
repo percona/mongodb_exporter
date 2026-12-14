@@ -78,7 +78,7 @@ OPTIONS="--mongodb.uri=mongodb://127.0.0.1:27017 --web.listen-address=:9216"
 Then run `systemctl enable --now mongodb_exporter`. To change unit settings, use a drop-in rather than editing or copying
 the unit: `systemctl edit mongodb_exporter` creates `/etc/systemd/system/mongodb_exporter.service.d/override.conf`.
 
-##### Upgrading from v0.54.0 or earlier
+##### Upgrading from v0.55.0 or earlier
 Earlier packages installed the unit to `/etc/systemd/system` with `Group=nogroup`, which does not exist on RHEL-family
 systems, so the service never started there. The upgrade changes this:
 - The unit moves to `/usr/lib/systemd/system`. An unmodified old unit is removed. A modified one is kept as
