@@ -25,16 +25,10 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 )
 
-// diagnosticData83FixturePath is a getDiagnosticData reply captured from the MongoDB 8.3.2
-// instance of https://github.com/percona/mongodb_exporter/issues/1285, trimmed to the
-// subtrees the tests below need: serverStatus.opLatencies for the "histogram" bucket arrays
-// and serverStatus.metrics.query for the "histograms" nodes.
+// diagnosticData83FixturePath is a getDiagnosticData reply of MongoDB 8.3.2, trimmed to the subtrees the tests need.
 const diagnosticData83FixturePath = "testdata/get_diagnostic_data_8.3.json"
 
-// loadDiagnosticData83Fixture reads the captured command reply. Extended JSON is used instead of
-// encoding/json because the driver decodes arrays into primitive.A while encoding/json
-// produces []any, which makeMetrics silently walks past. A fixture parsed the plain way
-// hides everything array shaped, histogram buckets included.
+// loadDiagnosticData83Fixture reads the fixture as extended JSON, which decodes arrays to primitive.A as the driver does.
 func loadDiagnosticData83Fixture(t *testing.T) bson.M {
 	t.Helper()
 
@@ -103,13 +97,17 @@ func labelValues(family *dto.MetricFamily, name string) []string {
 	return values
 }
 
-// countsByLowerBound maps each bucket bound of a histogram family to the count of its series.
-func countsByLowerBound(family *dto.MetricFamily) map[string]float64 {
+// valuesByLabel returns the value of every series of a metric family, keyed by its value of the given label.
+func valuesByLabel(family *dto.MetricFamily, name string) map[string]float64 {
 	values := make(map[string]float64, len(family.GetMetric()))
 	for _, metric := range family.GetMetric() {
 		for _, label := range metric.GetLabel() {
-			if label.GetName() == histogramBoundLabel {
-				values[label.GetValue()] = metric.GetCounter().GetValue()
+			if label.GetName() == name {
+				value := metric.GetUntyped().GetValue()
+				if counter := metric.GetCounter(); counter != nil {
+					value = counter.GetValue()
+				}
+				values[label.GetValue()] = value
 			}
 		}
 	}

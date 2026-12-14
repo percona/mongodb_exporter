@@ -25,24 +25,77 @@ import (
 	_ "net/http/pprof"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/common/promslog"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/mongo/readpref"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/percona/mongodb_exporter/exporter/dsn_fix"
 )
 
 // Exporter holds Exporter methods and attributes.
 type Exporter struct {
-	client                *mongo.Client
-	clientMu              sync.Mutex
+	// client is the pooled client, nil until a connect has succeeded.
+	client atomic.Pointer[pooledClient]
+	// clientGroup collapses concurrent attempts to build client into one connect.
+	clientGroup           singleflight.Group
 	logger                *slog.Logger
 	opts                  *Opts
 	lock                  *sync.Mutex
 	totalCollectionsCount int
+	// nodeType is the last node type a lookup returned. Guarded by lock.
+	nodeType mongoDBNodeType
+}
+
+// pooledClient is the cached client with its health state: a generation, bumped by each passing
+// check, packed into one word with the failures since, so a stale failure cannot count.
+type pooledClient struct {
+	*mongo.Client
+
+	health atomic.Uint64
+}
+
+// generation returns the current health-check generation; failures from older ones are stale.
+func (p *pooledClient) generation() uint64 {
+	return p.health.Load() >> healthGenerationShift
+}
+
+// pass records a passing check. It returns false once a failing check has claimed the eviction,
+// since the pending disconnect would break this scrape.
+func (p *pooledClient) pass() bool {
+	for {
+		current := p.health.Load()
+		if current&healthFailureMask >= maxConsecutivePingFailures {
+			return false
+		}
+
+		next := (current>>healthGenerationShift + 1) << healthGenerationShift
+		if p.health.CompareAndSwap(current, next) {
+			return true
+		}
+	}
+}
+
+// fail records a failed check from generation gen; only the first failure per generation counts.
+// It returns true for exactly one check: the one that reaches maxConsecutivePingFailures.
+func (p *pooledClient) fail(gen uint64) bool {
+	for {
+		current := p.health.Load()
+		if current>>healthGenerationShift != gen {
+			return false
+		}
+
+		failures := current&healthFailureMask + 1
+		if p.health.CompareAndSwap(current, (gen+1)<<healthGenerationShift|failures) {
+			return failures == maxConsecutivePingFailures
+		}
+	}
 }
 
 // Opts holds new exporter options.
@@ -91,10 +144,31 @@ type Opts struct {
 var (
 	errCannotHandleType   = errors.New("don't know how to handle data type")
 	errUnexpectedDataType = errors.New("unexpected data type")
+	errConnectPanicked    = errors.New("cannot connect to MongoDB: connect panicked")
+	errClientEvicted      = errors.New("cannot connect to MongoDB: pooled client is being replaced")
 )
 
 const (
 	defaultCacheSize = 1000
+
+	// defaultConnectTimeout replaces a zero (unbounded) timeout where one is required.
+	// It matches the driver's server-selection default.
+	defaultConnectTimeout = 30 * time.Second
+
+	// defaultMaxConnIdleTime closes idle connections, which the driver otherwise reuses unchecked
+	// even after a middlebox has dropped them.
+	defaultMaxConnIdleTime = 5 * time.Minute
+
+	// maxConsecutivePingFailures is how many failed health checks in a row evict the pooled client.
+	maxConsecutivePingFailures = 3
+
+	// disconnectTimeout bounds a teardown disconnect, whose endSessions can otherwise wait forever
+	// on a vanished server.
+	disconnectTimeout = 5 * time.Second
+
+	// healthGenerationShift splits pooledClient.health into generation (high) and failures (low).
+	healthGenerationShift = 32
+	healthFailureMask     = 1<<healthGenerationShift - 1
 )
 
 // New connects to the database and returns a new Exporter instance.
@@ -108,21 +182,22 @@ func New(opts *Opts) *Exporter {
 		opts.Logger = promslog.New(promslogConfig)
 	}
 
-	ctx := context.Background()
-
 	exp := &Exporter{
 		logger:                opts.Logger,
 		opts:                  opts,
 		lock:                  &sync.Mutex{},
 		totalCollectionsCount: -1, // Not calculated yet. waiting the db connection.
 	}
-	// Try initial connect. Connection will be retried with every scrape.
-	go func() {
-		_, err := exp.getClient(ctx)
-		if err != nil {
-			exp.logger.Error("Cannot connect to MongoDB", "error", err)
-		}
-	}()
+	// Warm the pool so the first scrape does not pay for the connect. Scrapes retry on failure,
+	// but log it here so a bad URI surfaces at startup.
+	if opts.GlobalConnPool {
+		go func() {
+			_, err := exp.getClient(context.Background())
+			if err != nil {
+				exp.logger.Error("Cannot connect to MongoDB", "error", err)
+			}
+		}()
+	}
 
 	return exp
 }
@@ -137,7 +212,7 @@ func (e *Exporter) getTotalCollectionsCount() int {
 func (e *Exporter) makeRegistry(ctx context.Context, client *mongo.Client, topologyInfo labelsGetter, requestOpts Opts) *prometheus.Registry {
 	registry := prometheus.NewRegistry()
 
-	nodeType, err := getNodeType(ctx, client)
+	nodeType, err := e.nodeTypeFor(ctx, client)
 	if err != nil {
 		e.logger.Error("Registry - Cannot get node type", "error", err)
 	}
@@ -270,39 +345,38 @@ func (e *Exporter) makeRegistry(ctx context.Context, client *mongo.Client, topol
 	return registry
 }
 
+// getClient returns a client to scrape with, always within the scrape's budget, so a struggling
+// MongoDB shows up as mongodb_up 0 rather than a timed-out scrape.
 func (e *Exporter) getClient(ctx context.Context) (*mongo.Client, error) {
-	if e.opts.GlobalConnPool {
-		// Get global client. Maybe it must be initialized first.
-		// Initialization is retried with every scrape until it succeeds once.
-		e.clientMu.Lock()
-		defer e.clientMu.Unlock()
-
-		// If client is already initialized, and Ping is successful -- return it.
-		if e.client != nil {
-			err := e.client.Ping(ctx, nil)
-			if err != nil {
-				return nil, fmt.Errorf("cannot connect to MongoDB: %w", err)
-			}
-
-			return e.client, nil
-		}
-
-		client, err := connect(context.Background(), e.opts)
-		if err != nil {
-			return nil, err
-		}
-		e.client = client
-
-		return client, nil
+	if !e.opts.GlobalConnPool {
+		// Create a new client for every scrape. The caller disconnects it.
+		return connect(ctx, e.opts)
 	}
 
-	// !e.opts.GlobalConnPool: create new client for every scrape.
-	client, err := connect(ctx, e.opts)
-	if err != nil {
-		return nil, err
+	if pooled := e.client.Load(); pooled != nil {
+		return e.checkClient(ctx, pooled)
 	}
 
-	return client, nil
+	// The connect has its own budget, so scrapes shorter than a connect can still fill the pool.
+	// Concurrent scrapes share one connect, each giving up at its own deadline.
+	built := e.clientGroup.DoChan("", e.buildClient)
+
+	select {
+	case res := <-built:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+
+		// select may pick this case even though ctx is done. Fail the spent scrape anyway;
+		// the client is cached for the next one.
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("cannot connect to MongoDB: %w", ctx.Err())
+		}
+
+		return res.Val.(*mongo.Client), nil //nolint:forcetypeassert
+	case <-ctx.Done():
+		return nil, fmt.Errorf("cannot connect to MongoDB: %w", ctx.Err())
+	}
 }
 
 // Handler returns an http.Handler that serves metrics. Can be used instead of
@@ -341,14 +415,16 @@ func (e *Exporter) Handler() http.Handler {
 			}
 		}
 
-		// Close client after usage.
+		// Close client after usage, in the background since it can take up to disconnectTimeout.
 		if !e.opts.GlobalConnPool {
 			defer func() {
 				if client != nil {
-					err := client.Disconnect(ctx)
-					if err != nil {
-						e.logger.Error("Cannot disconnect client", "error", err)
-					}
+					go func() {
+						err := disconnectClient(ctx, client)
+						if err != nil {
+							e.logger.Error("Cannot disconnect client", "error", err)
+						}
+					}()
 				}
 			}()
 		}
@@ -381,6 +457,73 @@ func (e *Exporter) Handler() http.Handler {
 
 		h.ServeHTTP(w, r)
 	})
+}
+
+// nodeTypeFor returns the node type, falling back to the last known one if the lookup fails,
+// so a spent scrape does not relabel mongodb_up and leave a stale series.
+func (e *Exporter) nodeTypeFor(ctx context.Context, client *mongo.Client) (mongoDBNodeType, error) {
+	nodeType, err := getNodeType(ctx, client)
+
+	e.lock.Lock()
+	defer e.lock.Unlock()
+
+	if err != nil {
+		return e.nodeType, err
+	}
+
+	e.nodeType = nodeType
+
+	return nodeType, nil
+}
+
+// checkClient pings the pooled client, returning it if healthy and dropping it after repeated failures.
+func (e *Exporter) checkClient(ctx context.Context, pooled *pooledClient) (*mongo.Client, error) {
+	// A check that never ran must not count toward eviction, or a few spent scrapes would evict
+	// a healthy client. A ping that times out once started does count.
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("cannot connect to MongoDB: %w", ctx.Err())
+	}
+
+	gen := pooled.generation()
+
+	// PrimaryPreferred, as for mongodb_up: the default primary read preference fails during an
+	// election and would evict a healthy client.
+	err := pooled.Ping(ctx, readpref.PrimaryPreferred())
+	if err == nil {
+		if !pooled.pass() {
+			// A failing check has claimed eviction and is about to disconnect this client.
+			return nil, errClientEvicted
+		}
+
+		return pooled.Client, nil
+	}
+
+	// A disconnected client is dropped at once; other failures evict once they repeat. A cancelled
+	// scrape (Prometheus hung up) says nothing about the client, so it does not count.
+	cancelled := errors.Is(ctx.Err(), context.Canceled)
+
+	if errors.Is(err, mongo.ErrClientDisconnected) || (!cancelled && pooled.fail(gen)) {
+		e.dropClient(ctx, pooled, err)
+	}
+
+	return nil, fmt.Errorf("cannot connect to MongoDB: %w", err)
+}
+
+// dropClient removes pooled from the cache and disconnects it in the background.
+// Only the caller that wins the swap disconnects.
+func (e *Exporter) dropClient(ctx context.Context, pooled *pooledClient, cause error) {
+	if !e.client.CompareAndSwap(pooled, nil) {
+		return
+	}
+
+	e.logger.Warn("Dropping unusable MongoDB client, reconnecting on next scrape", "error", cause)
+
+	go func() {
+		err := disconnectClient(ctx, pooled.Client)
+		if err != nil {
+			e.logger.Debug("Dropped MongoDB client did not disconnect cleanly", "error", err)
+		}
+	}()
 }
 
 // GetRequestOpts makes exporter.Opts structure from request filters and default options.
@@ -423,7 +566,45 @@ func GetRequestOpts(filters []string, defaultOpts *Opts) Opts {
 	return requestOpts
 }
 
-func connect(ctx context.Context, opts *Opts) (*mongo.Client, error) {
+// buildClient connects and caches the pooled client. It runs as a singleflight flight.
+func (e *Exporter) buildClient() (_ any, err error) {
+	// singleflight re-panics on a goroutine nothing recovers, which would crash the process.
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%w: %v", errConnectPanicked, r)
+		}
+	}()
+
+	// A flight started after an earlier one finished must not replace the live client.
+	if pooled := e.client.Load(); pooled != nil {
+		return pooled.Client, nil
+	}
+
+	// Resolved inside the flight: mongodb+srv:// lookups take no context and would block a scrape.
+	clientOpts, err := clientOptionsFor(e.opts)
+	if err != nil {
+		return nil, err
+	}
+
+	connectCtx, cancel := context.WithTimeout(context.Background(), boundConnect(clientOpts))
+	defer cancel()
+
+	newClient, err := connectWith(connectCtx, clientOpts)
+	if err != nil {
+		// Waiting scrapes may have given up already, so log the cause here.
+		e.logger.Error("MongoDB connect attempt failed", "error", err)
+
+		return nil, err
+	}
+
+	e.client.Store(&pooledClient{Client: newClient})
+
+	return newClient, nil
+}
+
+// clientOptionsFor builds driver options. URI timeouts win over --mongodb.connect-timeout-ms, and
+// a URI connectTimeoutMS alone keeps the default selection timeout. Zero means unbounded.
+func clientOptionsFor(opts *Opts) (*options.ClientOptions, error) {
 	clientOpts, err := dsn_fix.ClientOptionsForDSN(opts.URI)
 	if err != nil {
 		return nil, fmt.Errorf("invalid dsn: %w", err)
@@ -432,21 +613,95 @@ func connect(ctx context.Context, opts *Opts) (*mongo.Client, error) {
 	clientOpts.SetDirect(opts.DirectConnect)
 	clientOpts.SetAppName("mongodb_exporter")
 
-	if clientOpts.ConnectTimeout == nil {
-		connectTimeout := time.Duration(opts.ConnectTimeoutMS) * time.Millisecond
-		clientOpts.SetConnectTimeout(connectTimeout)
-		clientOpts.SetServerSelectionTimeout(connectTimeout)
+	if clientOpts.MaxConnIdleTime == nil {
+		clientOpts.SetMaxConnIdleTime(defaultMaxConnIdleTime)
 	}
 
+	var connectTimeout time.Duration
+	if opts.ConnectTimeoutMS > 0 {
+		connectTimeout = time.Duration(opts.ConnectTimeoutMS) * time.Millisecond
+	}
+
+	connectFromURI := clientOpts.ConnectTimeout != nil
+	if connectFromURI {
+		connectTimeout = *clientOpts.ConnectTimeout
+	}
+
+	selectionTimeout := connectTimeout
+	switch {
+	case clientOpts.ServerSelectionTimeout != nil:
+		selectionTimeout = *clientOpts.ServerSelectionTimeout
+	case connectFromURI:
+		selectionTimeout = defaultConnectTimeout
+	}
+
+	clientOpts.SetConnectTimeout(connectTimeout)
+	clientOpts.SetServerSelectionTimeout(selectionTimeout)
+
+	return clientOpts, nil
+}
+
+// boundConnect replaces zero timeouts for the detached pooled connect and returns its budget:
+// the sum of both timeouts, since the driver spends them in sequence.
+func boundConnect(clientOpts *options.ClientOptions) time.Duration {
+	connectTimeout := defaultConnectTimeout
+	if clientOpts.ConnectTimeout != nil && *clientOpts.ConnectTimeout > 0 {
+		connectTimeout = *clientOpts.ConnectTimeout
+	}
+
+	selectionTimeout := defaultConnectTimeout
+	if clientOpts.ServerSelectionTimeout != nil && *clientOpts.ServerSelectionTimeout > 0 {
+		selectionTimeout = *clientOpts.ServerSelectionTimeout
+	}
+
+	clientOpts.SetConnectTimeout(connectTimeout)
+	clientOpts.SetServerSelectionTimeout(selectionTimeout)
+
+	return connectTimeout + selectionTimeout
+}
+
+// disconnectClient disconnects on a cancel-only context: a deadline makes the driver busy-wait
+// for checked-out connections, while cancellation still bounds endSessions.
+func disconnectClient(ctx context.Context, client *mongo.Client) error {
+	ctx, cancel := disconnectContext(ctx)
+	defer cancel()
+
+	return client.Disconnect(ctx) //nolint:wrapcheck
+}
+
+// disconnectContext returns a context detached from ctx's cancellation, with no deadline,
+// that is cancelled after disconnectTimeout.
+func disconnectContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	timer := time.AfterFunc(disconnectTimeout, cancel)
+
+	return ctx, func() {
+		timer.Stop()
+		cancel()
+	}
+}
+
+func connect(ctx context.Context, opts *Opts) (*mongo.Client, error) {
+	clientOpts, err := clientOptionsFor(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	return connectWith(ctx, clientOpts)
+}
+
+// connectWith is connect for a caller that already holds resolved options.
+func connectWith(ctx context.Context, clientOpts *options.ClientOptions) (*mongo.Client, error) {
 	client, err := mongo.Connect(ctx, clientOpts)
 	if err != nil {
 		return nil, fmt.Errorf("invalid MongoDB options: %w", err)
 	}
 
-	err = client.Ping(ctx, nil)
+	// PrimaryPreferred so a replica set mid-election still connects.
+	err = client.Ping(ctx, readpref.PrimaryPreferred())
 	if err != nil {
-		// Ping failed. Close background connections. Error is ignored since the ping error is more relevant.
-		_ = client.Disconnect(ctx)
+		// Ping failed. Close background connections asynchronously; the ping error is more relevant.
+		go func() { _ = disconnectClient(ctx, client) }()
 
 		return nil, fmt.Errorf("cannot connect to MongoDB: %w", err)
 	}
