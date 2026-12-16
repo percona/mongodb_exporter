@@ -47,8 +47,10 @@ jobs:
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full commit SHA, got '$SHA'"; exit 1; }
           [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git rev-parse HEAD), not $SHA"; exit 1; }
           [ "$(tr -d ' \r\n' < VERSION)" = "$TAG" ] || { echo "::error::VERSION at $SHA is $(cat VERSION), not $TAG"; exit 1; }
-          git fetch -q origin "refs/tags/$TAG:refs/tags/$TAG" 2>/dev/null || true
-          if existing=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}"); then
+          remote=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}") || { echo "::error::cannot read tags from origin"; exit 1; }
+          existing=$(awk -v t="refs/tags/$TAG^{}" '$2 == t { print $1 }' <<<"$remote")
+          [ -n "$existing" ] || existing=$(awk '{ print $1; exit }' <<<"$remote")
+          if [ -n "$existing" ]; then
             # A re-run after a failure past this step finds its own tag and releases it again.
             [ "$existing" = "$SHA" ] || { echo "::error::tag $TAG exists at $existing, not $SHA"; exit 1; }
             echo "tag $TAG is already on $SHA"
