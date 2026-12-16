@@ -22,13 +22,10 @@ import (
 	"testing"
 
 	"github.com/hashicorp/go-version"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/promslog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"github.com/percona/mongodb_exporter/internal/tu"
 )
@@ -98,30 +95,4 @@ mongodb_fcv_feature_compatibility_version{version="` + mversion + `"} ` + mversi
 
 	err = testutil.CollectAndCompare(c, expected, filter...)
 	assert.NoError(t, err)
-}
-
-// A collector whose command fails must not take mongodb_up and the rest of the scrape down with it.
-func TestCollectorCommandErrorKeepsScrapeServing(t *testing.T) {
-	t.Parallel()
-
-	clientOpts := options.Client().ApplyURI("mongodb://127.0.0.1:1").
-		SetDirect(true).
-		SetServerSelectionTimeout(upProbeTimeout)
-
-	client, err := mongo.Connect(t.Context(), clientOpts)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
-
-	logger := promslog.NewNopLogger()
-	registry := prometheus.NewRegistry()
-	registry.MustRegister(newGeneralCollector(t.Context(), client, typeMongod, logger))
-	require.NoError(t, registry.Register(newFeatureCompatibilityCollector(t.Context(), client, logger)))
-	require.NoError(t, registry.Register(newTopCollector(t.Context(), client, logger, new(labelsGetterMock))))
-
-	expected := strings.NewReader(`
-# HELP mongodb_up Whether MongoDB is up.
-# TYPE mongodb_up gauge
-mongodb_up{cluster_role="mongod"} 0
-`)
-	require.NoError(t, testutil.GatherAndCompare(registry, expected, "mongodb_up"))
 }

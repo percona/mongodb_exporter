@@ -81,7 +81,7 @@ func (d *baseCollector) describe(ch chan<- *prometheus.Desc, collect func(mCh ch
 	for m := range metrics {
 		err := m.Desc().Err()
 		if err != nil {
-			d.logger.Error("Skipping invalid metric", "error", err)
+			d.logger.Error("Skipping invalid metric", "error", err.Error())
 
 			continue
 		}
