@@ -47,11 +47,15 @@ jobs:
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full commit SHA, got '$SHA'"; exit 1; }
           [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git rev-parse HEAD), not $SHA"; exit 1; }
           [ "$(tr -d ' \r\n' < VERSION)" = "$TAG" ] || { echo "::error::VERSION at $SHA is $(cat VERSION), not $TAG"; exit 1; }
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
-            echo "::error::tag $TAG exists already"; exit 1
+          git fetch -q origin "refs/tags/$TAG:refs/tags/$TAG" 2>/dev/null || true
+          if existing=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}"); then
+            # A re-run after a failure past this step finds its own tag and releases it again.
+            [ "$existing" = "$SHA" ] || { echo "::error::tag $TAG exists at $existing, not $SHA"; exit 1; }
+            echo "tag $TAG is already on $SHA"
+          else
+            git tag "$TAG" "$SHA"
+            git push origin "refs/tags/$TAG"
           fi
-          git tag "$TAG" "$SHA"
-          git push origin "refs/tags/$TAG"
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
