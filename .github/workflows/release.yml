@@ -53,6 +53,9 @@ jobs:
           if [ -n "$existing" ]; then
             # A re-run after a failure past this step finds its own tag and releases it again.
             [ "$existing" = "$SHA" ] || { echo "::error::tag $TAG exists at $existing, not $SHA"; exit 1; }
+            # GoReleaser reads the local tag, which checkout misses when the tag came after it.
+            git fetch -q --force origin "refs/tags/$TAG:refs/tags/$TAG" || { echo "::error::cannot fetch tag $TAG"; exit 1; }
+            [ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$SHA" ] || { echo "::error::local tag $TAG is not on $SHA"; exit 1; }
             echo "tag $TAG is already on $SHA"
           else
             git tag "$TAG" "$SHA"
