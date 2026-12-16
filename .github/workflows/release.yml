@@ -38,7 +38,7 @@ jobs:
 
       # Claude Code sessions cannot push tags, and a tag pushed with GITHUB_TOKEN starts no other workflow.
       - name: Create the tag
-        if: inputs.tag != ''
+        if: inputs.tag != '' || inputs.sha != ''
         env:
           TAG: ${{ inputs.tag }}
           SHA: ${{ inputs.sha }}
