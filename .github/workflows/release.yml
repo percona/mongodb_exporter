@@ -1,12 +1,22 @@
 name: goreleaser
+run-name: release ${{ inputs.tag || github.ref_name }}
 
 on:
   push:
     # run when new tag is pushed
     tags:
       - v*
-  # manually trigger the release
+  # manually trigger the release; with tag and sha, the run creates the tag itself
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag to create, vX.Y.Z (empty: release the ref the run starts on)"
+        required: false
+        default: ""
+      sha:
+        description: "Full commit SHA to tag; required with tag"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -23,7 +33,35 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           fetch-depth: 0
+
+      # Claude Code sessions cannot push tags, and a tag pushed with GITHUB_TOKEN starts no other workflow.
+      - name: Create the tag
+        if: inputs.tag != '' || inputs.sha != ''
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag must be vX.Y.Z, got '$TAG'"; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full commit SHA, got '$SHA'"; exit 1; }
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git rev-parse HEAD), not $SHA"; exit 1; }
+          [ "$(tr -d ' \r\n' < VERSION)" = "$TAG" ] || { echo "::error::VERSION at $SHA is $(cat VERSION), not $TAG"; exit 1; }
+          remote=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}") || { echo "::error::cannot read tags from origin"; exit 1; }
+          existing=$(awk -v t="refs/tags/$TAG^{}" '$2 == t { print $1 }' <<<"$remote")
+          [ -n "$existing" ] || existing=$(awk '{ print $1; exit }' <<<"$remote")
+          if [ -n "$existing" ]; then
+            # A re-run after a failure past this step finds its own tag and releases it again.
+            [ "$existing" = "$SHA" ] || { echo "::error::tag $TAG exists at $existing, not $SHA"; exit 1; }
+            [ "$GITHUB_RUN_ATTEMPT" -gt 1 ] || { echo "::error::tag $TAG exists already; re-run the failed run instead"; exit 1; }
+            # GoReleaser reads the local tag, which checkout misses when the tag came after it.
+            git fetch -q --force origin "refs/tags/$TAG:refs/tags/$TAG" || { echo "::error::cannot fetch tag $TAG"; exit 1; }
+            [ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$SHA" ] || { echo "::error::local tag $TAG is not on $SHA"; exit 1; }
+            echo "tag $TAG is already on $SHA"
+          else
+            git tag "$TAG" "$SHA"
+            git push origin "refs/tags/$TAG"
+          fi
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -57,3 +95,4 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: ${{ inputs.tag }}
