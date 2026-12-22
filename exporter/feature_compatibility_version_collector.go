@@ -59,7 +59,6 @@ func (d *featureCompatibilityCollector) collect(ch chan<- prometheus.Metric) {
 
 	m := make(map[string]interface{})
 	if err := res.Decode(&m); err != nil {
-		d.base.logger.Error("Failed to decode featureCompatibilityVersion", "error", err)
 		ch <- prometheus.NewInvalidMetric(prometheus.NewInvalidDesc(err), err)
 		return
 	}
@@ -69,7 +68,6 @@ func (d *featureCompatibilityCollector) collect(ch chan<- prometheus.Metric) {
 		versionString := fmt.Sprintf("%v", rawValue)
 		version, err := strconv.ParseFloat(versionString, 64)
 		if err != nil {
-			d.base.logger.Error("Failed to parse featureCompatibilityVersion", "error", err)
 			ch <- prometheus.NewInvalidMetric(prometheus.NewInvalidDesc(err), err)
 			return
 		}
