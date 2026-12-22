@@ -122,7 +122,7 @@ func assertOverallUp(t *testing.T, body string, targets []overallTarget) {
 			up = "1"
 		}
 
-		want := regexp.MustCompile(fmt.Sprintf(`mongodb_up\{[^}]*instance="%s"[^}]*\} %s\n`, target.nodeName, up))
+		want := regexp.MustCompile(fmt.Sprintf(`mongodb_up\{[^}]*mongo_instance="%s"[^}]*\} %s\n`, target.nodeName, up))
 		assert.Regexp(t, want, body, "mongodb_up for %s", target.nodeName)
 	}
 }
