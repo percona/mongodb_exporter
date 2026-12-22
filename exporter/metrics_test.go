@@ -982,3 +982,20 @@ func TestQueueWaitTimeHistogram(t *testing.T) {
 		}
 	})
 }
+
+func TestInvalidMetricErrorNamesField(t *testing.T) {
+	t.Parallel()
+
+	doc := bson.M{"wiredTiger": bson.M{"size": primitive.NewDecimal128(0, 1)}}
+
+	metrics := makeMetrics("serverStatus", doc, nil, false)
+	require.Len(t, metrics, 1)
+
+	err := metrics[0].Desc().Err()
+	require.ErrorIs(t, err, errCannotHandleType)
+	require.ErrorContains(t, err, "serverStatus.wiredTiger.size: primitive.Decimal128")
+
+	metrics = appendMetricValue(nil, "serverStatus.", "uptime", 1, map[string]string{"__reserved": "value"}, false)
+	require.Len(t, metrics, 1)
+	assert.ErrorContains(t, metrics[0].Desc().Err(), "serverStatus.uptime: ")
+}

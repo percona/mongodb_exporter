@@ -755,6 +755,7 @@ func arrayMembers(v []any, commonLabels map[string]string, path string, collisio
 func appendMetricValue(metrics []prometheus.Metric, prefix, name string, value any, labels map[string]string, compatibleMode bool) []prometheus.Metric {
 	rm, err := makeRawMetric(prefix, name, value, labels)
 	if err != nil {
+		err = errors.Wrap(err, prefix+name)
 		invalidMetric := prometheus.NewInvalidMetric(prometheus.NewInvalidDesc(err), err)
 		return append(metrics, invalidMetric)
 	}
@@ -774,6 +775,7 @@ func appendMetricValue(metrics []prometheus.Metric, prefix, name string, value a
 	for _, rawMetric := range rawMetrics {
 		metric, err := rawToPrometheusMetric(rawMetric)
 		if err != nil {
+			err = errors.Wrap(err, prefix+name)
 			invalidMetric := prometheus.NewInvalidMetric(prometheus.NewInvalidDesc(err), err)
 			metrics = append(metrics, invalidMetric)
 			continue
