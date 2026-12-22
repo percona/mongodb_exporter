@@ -41,13 +41,29 @@ jobs:
           ref: ${{ inputs.sha }}
           fetch-depth: 0
 
+      # GoReleaser pushes images before it creates the release, so a second release of a tag must stop here.
+      - name: Check that the tag is not released yet
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # On a branch, GoReleaser would release whatever tag is on HEAD, outside that tag's concurrency group.
+          [ -n "$INPUT_TAG" ] || [ "$GITHUB_REF_TYPE" = tag ] || { echo "::error::give tag and sha, or start the run on a tag"; exit 1; }
+          # The list includes drafts; the releases/tags endpoint does not.
+          drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.tag_name == env.TAG) | .draft') || { echo "::error::cannot list releases"; exit 1; }
+          case "$drafts" in
+            "") ;;
+            *false*) echo "::error::release $TAG is published already; release a new version instead"; exit 1 ;;
+            *) echo "::error::release $TAG has a draft already; publish it, or delete it to release again"; exit 1 ;;
+          esac
+
       # Claude Code sessions cannot push tags, and a tag pushed with GITHUB_TOKEN starts no other workflow.
       - name: Create the tag
         if: inputs.tag != '' || inputs.sha != ''
         env:
           TAG: ${{ inputs.tag }}
           SHA: ${{ inputs.sha }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag must be vX.Y.Z, got '$TAG'"; exit 1; }
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full commit SHA, got '$SHA'"; exit 1; }
@@ -59,15 +75,7 @@ jobs:
           if [ -n "$existing" ]; then
             # A re-run after a failure past this step finds its own tag and releases it again.
             [ "$existing" = "$SHA" ] || { echo "::error::tag $TAG exists at $existing, not $SHA"; exit 1; }
-            [ "$GITHUB_RUN_ATTEMPT" -gt 1 ] || { echo "::error::tag $TAG exists already; re-run the failed run instead"; exit 1; }
-            # A re-run of a published release would push new images over it; this endpoint finds only published ones.
-            status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GITHUB_TOKEN" \
-              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$TAG") || { echo "::error::cannot read release $TAG"; exit 1; }
-            case "$status" in
-              404) ;;
-              200) echo "::error::release $TAG is published already; release a new version instead"; exit 1 ;;
-              *) echo "::error::cannot read release $TAG: HTTP $status"; exit 1 ;;
-            esac
+            [ "$GITHUB_RUN_ATTEMPT" -gt 1 ] || { echo "::error::tag $TAG exists already; re-run the run that created it instead"; exit 1; }
             # GoReleaser reads the local tag, which checkout misses when the tag came after it.
             git fetch -q --force origin "refs/tags/$TAG:refs/tags/$TAG" || { echo "::error::cannot fetch tag $TAG"; exit 1; }
             [ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$SHA" ] || { echo "::error::local tag $TAG is not on $SHA"; exit 1; }
