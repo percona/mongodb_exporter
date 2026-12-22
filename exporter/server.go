@@ -23,10 +23,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/exporter-toolkit/web"
 
 	"github.com/percona/mongodb_exporter/internal/redact"
@@ -105,6 +107,14 @@ func multiTargetHandler(serverMap ServerMap) http.HandlerFunc {
 	}
 }
 
+func wrapGathererWithRelease(g prometheus.Gatherer, release func()) prometheus.Gatherer {
+	return prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
+		defer release()
+
+		return g.Gather() //nolint:wrapcheck
+	})
+}
+
 // OverallTargetsHandler is a handler to scrape all the targets in one request.
 // Adds instance label to each metric.
 func OverallTargetsHandler(exporters []*Exporter, logger *slog.Logger) http.HandlerFunc {
@@ -119,6 +129,17 @@ func OverallTargetsHandler(exporters []*Exporter, logger *slog.Logger) http.Hand
 		var gatherers prometheus.Gatherers
 		gatherers = append(gatherers, prometheus.DefaultGatherer)
 
+		releases := make([]func(), 0, len(exporters))
+		var releaseOnce sync.Once
+		releaseAll := func() {
+			releaseOnce.Do(func() {
+				for _, release := range releases {
+					release()
+				}
+			})
+		}
+		defer releaseAll()
+
 		filters := r.URL.Query()["collect[]"]
 
 		for _, e := range exporters {
@@ -127,7 +148,8 @@ func OverallTargetsHandler(exporters []*Exporter, logger *slog.Logger) http.Hand
 
 			requestOpts := GetRequestOpts(filters, e.opts)
 
-			client, err := e.getClient(ctx)
+			client, releaseClient, err := e.acquireClient(ctx)
+			releases = append(releases, releaseClient)
 			if err != nil {
 				e.logger.Error("Cannot connect to MongoDB", "error", err)
 			}
@@ -167,8 +189,8 @@ func OverallTargetsHandler(exporters []*Exporter, logger *slog.Logger) http.Hand
 			gatherers = append(gatherers, gw)
 		}
 
-		// Delegate http serving to Prometheus client library, which will call collector.Collect.
-		h := promhttp.HandlerFor(gatherers, promhttp.HandlerOpts{
+		// Release borrowed clients right after Gather finishes, before writing the HTTP body.
+		h := promhttp.HandlerFor(wrapGathererWithRelease(gatherers, releaseAll), promhttp.HandlerOpts{
 			ErrorHandling: promhttp.ContinueOnError,
 			ErrorLog:      newHTTPErrorLogger(logger),
 		})
