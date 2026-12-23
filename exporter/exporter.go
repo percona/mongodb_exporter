@@ -274,7 +274,7 @@ func (e *Exporter) makeRegistry(ctx context.Context, client *mongo.Client, topol
 		cc := newCollectionStatsCollector(ctx, client, e.opts.Logger,
 			e.opts.DiscoveringMode,
 			topologyInfo, e.opts.CollStatsNamespaces, e.opts.CollStatsEnableDetails)
-		registry.MustRegister(cc)
+		e.registerOptional(registry, "collstats", cc)
 	}
 
 	// If we manually set the collection names we want or auto discovery is set.
@@ -282,64 +282,64 @@ func (e *Exporter) makeRegistry(ctx context.Context, client *mongo.Client, topol
 		ic := newIndexStatsCollector(ctx, client, e.opts.Logger,
 			e.opts.DiscoveringMode, e.opts.EnableOverrideDescendingIndex,
 			topologyInfo, e.opts.IndexStatsCollections)
-		registry.MustRegister(ic)
+		e.registerOptional(registry, "indexstats", ic)
 	}
 
 	if e.opts.EnableDiagnosticData && requestOpts.EnableDiagnosticData {
 		ddc := newDiagnosticDataCollector(ctx, client, e.opts.Logger,
 			e.opts.CompatibleMode, topologyInfo, dbBuildInfo, e.opts.EnableDiagnosticDataHistograms)
-		registry.MustRegister(ddc)
+		e.registerOptional(registry, "diagnostic_data", ddc)
 	}
 
 	if e.opts.EnableDBStats && limitsOk && requestOpts.EnableDBStats {
 		cc := newDBStatsCollector(ctx, client, e.opts.Logger,
 			e.opts.CompatibleMode, topologyInfo, nil, e.opts.EnableDBStatsFreeStorage)
-		registry.MustRegister(cc)
+		e.registerOptional(registry, "dbstats", cc)
 	}
 
 	if e.opts.EnableCurrentopMetrics && nodeType != typeMongos && requestOpts.EnableCurrentopMetrics {
 		coc := newCurrentopCollector(ctx, client, e.opts.Logger,
 			e.opts.CompatibleMode, topologyInfo, e.opts.CurrentOpSlowTime)
-		registry.MustRegister(coc)
+		e.registerOptional(registry, "currentop", coc)
 	}
 
 	if e.opts.EnableProfile && nodeType != typeMongos && limitsOk && requestOpts.EnableProfile && e.opts.ProfileTimeTS != 0 {
 		pc := newProfileCollector(ctx, client, e.opts.Logger,
 			e.opts.CompatibleMode, topologyInfo, e.opts.ProfileTimeTS)
-		registry.MustRegister(pc)
+		e.registerOptional(registry, "profile", pc)
 	}
 
 	if e.opts.EnableTopMetrics && nodeType != typeMongos && limitsOk && requestOpts.EnableTopMetrics {
 		tc := newTopCollector(ctx, client, e.opts.Logger, topologyInfo)
-		registry.MustRegister(tc)
+		e.registerOptional(registry, "top", tc)
 	}
 
 	// replSetGetStatus is not supported through mongos.
 	if e.opts.EnableReplicasetStatus && nodeType != typeMongos && requestOpts.EnableReplicasetStatus {
 		rsgsc := newReplicationSetStatusCollector(ctx, client, e.opts.Logger,
 			e.opts.CompatibleMode, topologyInfo)
-		registry.MustRegister(rsgsc)
+		e.registerOptional(registry, "replset_status", rsgsc)
 	}
 
 	// replSetGetStatus is not supported through mongos.
 	if e.opts.EnableReplicasetConfig && nodeType != typeMongos && requestOpts.EnableReplicasetConfig {
 		rsgsc := newReplicationSetConfigCollector(ctx, client, e.opts.Logger,
 			e.opts.CompatibleMode, topologyInfo)
-		registry.MustRegister(rsgsc)
+		e.registerOptional(registry, "replset_config", rsgsc)
 	}
 	if e.opts.EnableShards && nodeType == typeMongos && requestOpts.EnableShards {
 		sc := newShardsCollector(ctx, client, e.opts.Logger, e.opts.CompatibleMode)
-		registry.MustRegister(sc)
+		e.registerOptional(registry, "shards", sc)
 	}
 
 	if e.opts.EnableFCV && nodeType != typeMongos {
 		fcvc := newFeatureCompatibilityCollector(ctx, client, e.opts.Logger)
-		registry.MustRegister(fcvc)
+		e.registerOptional(registry, "fcv", fcvc)
 	}
 
 	if e.opts.EnablePBMMetrics && requestOpts.EnablePBMMetrics {
 		pbmc := newPbmCollector(ctx, client, e.opts.URI, e.opts.ConnectTimeoutMS, e.opts.Logger)
-		registry.MustRegister(pbmc)
+		e.registerOptional(registry, "pbm", pbmc)
 	}
 
 	return registry
@@ -457,6 +457,14 @@ func (e *Exporter) Handler() http.Handler {
 
 		h.ServeHTTP(w, r)
 	})
+}
+
+// registerOptional registers an optional collector, logging and skipping it if registration fails.
+func (e *Exporter) registerOptional(registry *prometheus.Registry, name string, c prometheus.Collector) {
+	err := registry.Register(c)
+	if err != nil {
+		e.logger.Error("Registry - Cannot register collector, skipping it", "collector", name, "error", err.Error())
+	}
 }
 
 // nodeTypeFor returns the node type, falling back to the last known one if the lookup fails,
