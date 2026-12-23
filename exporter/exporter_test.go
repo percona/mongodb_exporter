@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +41,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"github.com/percona/mongodb_exporter/internal/tu"
@@ -1458,4 +1460,215 @@ func TestMakeRegistryBuildInfoWarning(t *testing.T) {
 			assert.Equal(t, tc.wantWarn, warned)
 		})
 	}
+}
+
+func TestMakeRegistrySkipsOptionalCollectorThatFailsToRegister(t *testing.T) {
+	t.Parallel()
+
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+
+	for _, tc := range registryClashCases() {
+		mt.Run(tc.name, func(mt *mtest.T) {
+			mt.AddMockResponses(tc.replies...)
+			assertRegistrySkipsCollector(mt, tc)
+		})
+	}
+}
+
+type registryClashCase struct {
+	name      string
+	opts      Opts
+	replies   []bson.D
+	collector string
+	prefix    string
+	wantError string
+	healthy   map[string]float64
+}
+
+func registryStart(isMaster bson.D) []bson.D {
+	return []bson.D{
+		isMaster,
+		mtest.CreateSuccessResponse(bson.E{Key: "version", Value: "8.0.0"}),
+		mtest.CreateSuccessResponse(),
+	}
+}
+
+func diagnosticDataReplies(data bson.D) []bson.D {
+	return []bson.D{
+		mtest.CreateSuccessResponse(bson.E{Key: "ismaster", Value: true}),
+		mtest.CreateSuccessResponse(bson.E{Key: "ismaster", Value: true}),
+		mtest.CreateSuccessResponse(bson.E{Key: "data", Value: data}),
+		mtest.CreateSuccessResponse(bson.E{Key: "parsed", Value: bson.D{}}),
+	}
+}
+
+//nolint:funlen
+func registryClashCases() []registryClashCase {
+	primary := registryStart(mtest.CreateSuccessResponse(bson.E{Key: "ismaster", Value: true}))
+	fcv := []bson.D{mtest.CreateSuccessResponse(bson.E{Key: "featureCompatibilityVersion", Value: bson.D{{Key: "version", Value: "8.0"}}})}
+	fcvServed := map[string]float64{"mongodb_fcv_feature_compatibility_version": 8}
+	twoDatabases := mtest.CreateSuccessResponse(bson.E{Key: "databases", Value: bson.A{
+		bson.D{{Key: "name", Value: "db1"}},
+		bson.D{{Key: "name", Value: "db2"}},
+	}})
+	oneDatabase := mtest.CreateSuccessResponse(bson.E{Key: "databases", Value: bson.A{bson.D{{Key: "name", Value: "db1"}}}})
+	helpClash := "inconsistent label names or help strings"
+	registered := "previously registered descriptor"
+
+	return []registryClashCase{
+		{
+			name: "dbstats help clash across databases",
+			opts: Opts{EnableDBStats: true, EnableFCV: true},
+			replies: slices.Concat(primary, []bson.D{
+				twoDatabases,
+				mtest.CreateSuccessResponse(bson.E{Key: "a_b", Value: int32(1)}),
+				mtest.CreateSuccessResponse(bson.E{Key: "a b", Value: int32(2)}),
+			}, fcv),
+			collector: "dbstats", prefix: "mongodb_dbstats_", wantError: helpClash, healthy: fcvServed,
+		},
+		{
+			name: "collstats help clash across collections",
+			opts: Opts{EnableCollStats: true, CollStatsNamespaces: []string{"db1.c1", "db1.c2"}, EnableFCV: true},
+			replies: slices.Concat(primary, []bson.D{
+				oneDatabase,
+				mtest.CreateCursorResponse(0, "db1.$cmd.listCollections", mtest.FirstBatch,
+					bson.D{{Key: "name", Value: "c1"}, {Key: "type", Value: "collection"}},
+					bson.D{{Key: "name", Value: "c2"}, {Key: "type", Value: "collection"}}),
+				mtest.CreateCursorResponse(0, "db1.c1", mtest.FirstBatch, bson.D{{Key: "a_b", Value: int32(1)}}),
+				mtest.CreateCursorResponse(0, "db1.c2", mtest.FirstBatch, bson.D{{Key: "a b", Value: int32(2)}}),
+			}, fcv),
+			collector: "collstats", prefix: "mongodb_collstats_", wantError: helpClash, healthy: fcvServed,
+		},
+		{
+			name: "top help clash across namespaces",
+			opts: Opts{EnableTopMetrics: true, EnableFCV: true},
+			replies: slices.Concat(primary, []bson.D{mtest.CreateSuccessResponse(bson.E{Key: "totals", Value: bson.D{
+				{Key: "db1.c1", Value: bson.D{{Key: "a_b", Value: bson.D{{Key: "count", Value: int32(1)}}}}},
+				{Key: "db1.c2", Value: bson.D{{Key: "a b", Value: bson.D{{Key: "count", Value: int32(2)}}}}},
+			}})}, fcv),
+			collector: "top", prefix: "mongodb_top_", wantError: helpClash, healthy: fcvServed,
+		},
+		{
+			name: "replset config help clash",
+			opts: Opts{EnableReplicasetConfig: true, EnableFCV: true},
+			replies: slices.Concat(primary, []bson.D{mtest.CreateSuccessResponse(bson.E{Key: "config", Value: bson.D{
+				{Key: "a_b", Value: int32(1)},
+				{Key: "a", Value: bson.D{{Key: "b", Value: int32(2)}}},
+			}})}, fcv),
+			collector: "replset_config", prefix: "mongodb_rs_cfg_", wantError: helpClash, healthy: fcvServed,
+		},
+		{
+			name:      "diagnostic data clash with the general mongodb_up",
+			opts:      Opts{EnableDiagnosticData: true, EnableFCV: true},
+			replies:   slices.Concat(primary, diagnosticDataReplies(bson.D{{Key: "up", Value: int32(5)}}), fcv),
+			collector: "diagnostic_data", wantError: registered, healthy: fcvServed,
+		},
+		{
+			name:      "replset status clash with the general mongodb_up",
+			opts:      Opts{EnableReplicasetStatus: true, EnableFCV: true},
+			replies:   slices.Concat(primary, []bson.D{mtest.CreateSuccessResponse(bson.E{Key: "up", Value: int32(7)})}, fcv),
+			collector: "replset_status", wantError: registered, healthy: fcvServed,
+		},
+		{
+			name: "fcv clash with diagnostic data",
+			opts: Opts{EnableDiagnosticData: true, EnableFCV: true},
+			replies: slices.Concat(primary, diagnosticDataReplies(bson.D{
+				{Key: "fcv", Value: bson.D{{Key: "feature_compatibility_version", Value: int32(5)}}},
+			}), fcv),
+			collector: "fcv", wantError: registered,
+			healthy: map[string]float64{"mongodb_fcv_feature_compatibility_version": 5},
+		},
+		{
+			name: "currentop clash with diagnostic data",
+			opts: Opts{EnableDiagnosticData: true, EnableCurrentopMetrics: true, EnableFCV: true},
+			replies: slices.Concat(primary, diagnosticDataReplies(bson.D{
+				{Key: "currentop", Value: bson.D{{Key: "fsync_lock_state", Value: int32(1)}}},
+			}), []bson.D{mtest.CreateSuccessResponse(bson.E{Key: "inprog", Value: bson.A{}})}, fcv),
+			collector: "currentop", wantError: registered, healthy: fcvServed,
+		},
+		{
+			name: "profile clash with diagnostic data",
+			opts: Opts{EnableDiagnosticData: true, EnableProfile: true, ProfileTimeTS: 30, EnableFCV: true},
+			replies: slices.Concat(primary, diagnosticDataReplies(bson.D{
+				{Key: "profile_slow_query", Value: bson.D{{Key: "count", Value: int32(9)}}},
+			}), []bson.D{
+				oneDatabase,
+				mtest.CreateCursorResponse(0, "db1.system.profile", mtest.FirstBatch, bson.D{{Key: "n", Value: int32(2)}}),
+			}, fcv),
+			collector: "profile", wantError: registered,
+			healthy: map[string]float64{"mongodb_fcv_feature_compatibility_version": 8, "mongodb_profile_slow_query_count": 9},
+		},
+		{
+			name: "pbm clash with diagnostic data",
+			opts: Opts{EnableDiagnosticData: true, EnablePBMMetrics: true, EnableFCV: true},
+			replies: slices.Concat(primary, diagnosticDataReplies(bson.D{
+				{Key: "pbm", Value: bson.D{{Key: "cluster_backup_configured", Value: int32(7)}}},
+			}), fcv, []bson.D{
+				mtest.CreateSuccessResponse(bson.E{Key: "ismaster", Value: true}),
+				mtest.CreateSuccessResponse(bson.E{Key: "parsed", Value: bson.D{}}),
+				mtest.CreateCursorResponse(0, "admin.pbmConfig", mtest.FirstBatch),
+			}),
+			collector: "pbm", wantError: registered,
+			healthy: map[string]float64{"mongodb_fcv_feature_compatibility_version": 8, "mongodb_pbm_cluster_backup_configured": 7},
+		},
+		{
+			name: "shards clash with diagnostic data on mongos",
+			opts: Opts{EnableDiagnosticData: true, EnableShards: true},
+			replies: slices.Concat(registryStart(mtest.CreateSuccessResponse(
+				bson.E{Key: "ismaster", Value: true}, bson.E{Key: "msg", Value: "isdbgrid"},
+			)), diagnosticDataReplies(bson.D{{Key: "mongos_sharding_chunks_total", Value: int32(3)}}), []bson.D{
+				mtest.CreateCursorResponse(0, "config.chunks", mtest.FirstBatch, bson.D{{Key: "n", Value: int32(4)}}),
+				mtest.CreateCursorResponse(0, "config.chunks", mtest.FirstBatch),
+				mtest.CreateSuccessResponse(bson.E{Key: "databases", Value: bson.A{}}),
+			}),
+			collector: "shards", wantError: registered,
+			healthy: map[string]float64{"mongodb_mongos_sharding_chunks_total": 3},
+		},
+	}
+}
+
+func assertRegistrySkipsCollector(mt *mtest.T, tc registryClashCase) {
+	mt.Helper()
+
+	logHandler := newErrorCountHandler(nil)
+	opts := tc.opts
+	opts.Logger = slog.New(logHandler)
+	e := New(&opts)
+
+	var registry *prometheus.Registry
+	require.NotPanics(mt, func() {
+		registry = e.makeRegistry(mt.Context(), mt.Client, labelsGetterMock{}, *e.opts)
+	})
+
+	families, err := registry.Gather()
+	require.NoError(mt, err)
+
+	served := make(map[string]float64)
+	for _, family := range families {
+		if tc.prefix != "" {
+			assert.NotContains(mt, family.GetName(), tc.prefix, "the collector that failed to register was still served")
+		}
+		metric := family.GetMetric()[0]
+		served[family.GetName()] = metric.GetGauge().GetValue() + metric.GetUntyped().GetValue() + metric.GetCounter().GetValue()
+	}
+	assert.InDelta(mt, 1.0, served["mongodb_up"], 0)
+	for name, value := range tc.healthy {
+		assert.InDelta(mt, value, served[name], 0, "a healthy collector was dropped too: %s", name)
+	}
+
+	var collectorErrors []string
+	for _, r := range logHandler.logRecords {
+		attrs := make(map[string]string)
+		r.Attrs(func(a slog.Attr) bool {
+			attrs[a.Key] = a.Value.String()
+
+			return true
+		})
+		if r.Level == slog.LevelError && attrs["collector"] != "" {
+			collectorErrors = append(collectorErrors, attrs["collector"]+": "+attrs["error"])
+		}
+	}
+	require.Len(mt, collectorErrors, 1, "want exactly one error, naming the skipped collector")
+	assert.True(mt, strings.HasPrefix(collectorErrors[0], tc.collector+": "), collectorErrors[0])
+	assert.Contains(mt, collectorErrors[0], tc.wantError)
 }
