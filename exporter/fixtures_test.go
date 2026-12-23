@@ -41,22 +41,46 @@ func loadDiagnosticData83Fixture(t *testing.T) bson.M {
 	return m
 }
 
-// gatherMetrics gathers metrics through a pedantic registry and returns them by name.
-func gatherMetrics(t *testing.T, metrics []prometheus.Metric) map[string]*dto.MetricFamily {
+// gatherFamilies exports the metrics the way the registry does at scrape time, so
+// duplicated series and inconsistent descriptors fail the test instead of the scrape.
+func gatherFamilies(t *testing.T, metrics []prometheus.Metric) []*dto.MetricFamily {
 	t.Helper()
 
 	reg := prometheus.NewPedanticRegistry()
 	require.NoError(t, reg.Register(staticCollector(metrics)), "descriptors must be consistent")
 
-	gatheredMetrics, err := reg.Gather()
+	families, err := reg.Gather()
 	require.NoError(t, err, "metrics must be exported only once")
 
-	metricsByName := make(map[string]*dto.MetricFamily, len(gatheredMetrics))
-	for _, metric := range gatheredMetrics {
-		metricsByName[metric.GetName()] = metric
+	return families
+}
+
+// gatherMetrics exports the metrics and indexes the families by name.
+func gatherMetrics(t *testing.T, metrics []prometheus.Metric) map[string]*dto.MetricFamily {
+	t.Helper()
+
+	families := gatherFamilies(t, metrics)
+
+	metricsByName := make(map[string]*dto.MetricFamily, len(families))
+	for _, family := range families {
+		metricsByName[family.GetName()] = family
 	}
 
 	return metricsByName
+}
+
+// gatheredMetricNames returns the exported metric names, in the order Gather sorts them.
+func gatheredMetricNames(t *testing.T, metrics []prometheus.Metric) []string {
+	t.Helper()
+
+	families := gatherFamilies(t, metrics)
+
+	names := make([]string, 0, len(families))
+	for _, family := range families {
+		names = append(names, family.GetName())
+	}
+
+	return names
 }
 
 // labelValues returns the value of the given label for every series of a metric family.
