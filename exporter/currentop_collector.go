@@ -101,7 +101,6 @@ func (d *currentopCollector) collect(ch chan<- prometheus.Metric) {
 
 	var r primitive.M
 	if err := res.Decode(&r); err != nil {
-		logger.Error("Failed to decode currentOp response", "error", err)
 		ch <- prometheus.NewInvalidMetric(prometheus.NewInvalidDesc(err), err)
 		return
 	}
@@ -113,7 +112,6 @@ func (d *currentopCollector) collect(ch chan<- prometheus.Metric) {
 		inprog, ok := r["inprog"].(primitive.A)
 
 		if !ok {
-			logger.Error(fmt.Sprintf("Invalid type primitive.A assertion for 'inprog': %T", r["inprog"]))
 			ch <- prometheus.NewInvalidMetric(prometheus.NewInvalidDesc(ErrInvalidOrMissingInprogEntry),
 				ErrInvalidOrMissingInprogEntry)
 		}
