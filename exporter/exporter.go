@@ -383,20 +383,8 @@ func (e *Exporter) getClient(ctx context.Context) (*mongo.Client, error) {
 // run for hooking up custom HTTP servers.
 func (e *Exporter) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		scrapeTimeoutHeader := r.Header.Get("X-Prometheus-Scrape-Timeout-Seconds")
-		seconds := 10.0
-
-		if scrapeTimeoutHeader != "" {
-			if parsedSeconds, err := strconv.ParseFloat(scrapeTimeoutHeader, 64); err == nil {
-				seconds = parsedSeconds
-			} else {
-				e.logger.Info("Invalid X-Prometheus-Scrape-Timeout-Seconds header", "error", err)
-			}
-		}
-		seconds -= float64(e.opts.TimeoutOffset)
-
 		var client *mongo.Client
-		ctx, cancel := context.WithTimeout(r.Context(), time.Duration(seconds*float64(time.Second)))
+		ctx, cancel := context.WithTimeout(r.Context(), e.scrapeTimeout(r))
 		defer cancel()
 
 		requestOpts := GetRequestOpts(r.URL.Query()["collect[]"], e.opts)
@@ -450,13 +438,31 @@ func (e *Exporter) Handler() http.Handler {
 		gatherers = append(gatherers, registry)
 
 		// Delegate http serving to Prometheus client library, which will call collector.Collect.
+		errorLog := newHTTPErrorLogger(e.logger)
 		h := promhttp.HandlerFor(gatherers, promhttp.HandlerOpts{
 			ErrorHandling: promhttp.ContinueOnError,
-			ErrorLog:      newHTTPErrorLogger(e.logger),
+			ErrorLog:      errorLog,
 		})
 
 		h.ServeHTTP(w, r)
+		errorLog.logSuppressedErrors()
 	})
+}
+
+func (e *Exporter) scrapeTimeout(r *http.Request) time.Duration {
+	seconds := 10.0
+
+	if header := r.Header.Get("X-Prometheus-Scrape-Timeout-Seconds"); header != "" {
+		parsedSeconds, err := strconv.ParseFloat(header, 64)
+		if err == nil {
+			seconds = parsedSeconds
+		} else {
+			e.logger.Info("Invalid X-Prometheus-Scrape-Timeout-Seconds header", "error", err)
+		}
+	}
+	seconds -= float64(e.opts.TimeoutOffset)
+
+	return time.Duration(seconds * float64(time.Second))
 }
 
 // nodeTypeFor returns the node type, falling back to the last known one if the lookup fails,
