@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"testing"
 
@@ -179,5 +180,24 @@ func TestOverallHandler(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMultiTargetUnixSocket(t *testing.T) {
+	t.Parallel()
+
+	// No server listens on the socket: the test only checks that the target is found.
+	uri := "mongodb://usr:pwd@%2Ftmp%2Fno-such.sock/?serverSelectionTimeoutMS=10"
+	serverMap := buildServerMap([]*Exporter{New(&Opts{URI: uri})}, promslog.NewNopLogger())
+
+	for target, status := range map[string]int{
+		"mongodb://%2Ftmp%2Fno-such.sock": http.StatusOK,
+		"%2Ftmp%2Fno-such.sock":           http.StatusOK,
+		"%2Ftmp%2Fother.sock":             http.StatusNotFound,
+	} {
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/scrape?target="+url.QueryEscape(target), nil)
+		multiTargetHandler(serverMap)(rr, req)
+		assert.Equal(t, status, rr.Code, target)
 	}
 }
