@@ -41,6 +41,12 @@ func Parse(uri string) (*url.URL, error) {
 	}
 	start := strings.LastIndex(rest[:end], "@") + 1
 
+	for _, host := range strings.Split(rest[start:end], ",") {
+		if strings.Contains(host, "%") && !IsSocket(host) {
+			return nil, err //nolint:wrapcheck
+		}
+	}
+
 	// "%25" is the only escape url.Parse accepts in a host, and it decodes to "%".
 	host := strings.ReplaceAll(rest[start:end], "%", "%25")
 	if fixed, fixedErr := url.Parse(scheme + "://" + rest[:start] + host + rest[end:]); fixedErr == nil {
@@ -48,4 +54,11 @@ func Parse(uri string) (*url.URL, error) {
 	}
 
 	return nil, err //nolint:wrapcheck
+}
+
+// IsSocket reports whether the host of a URI is a percent-encoded path to a UNIX domain socket.
+func IsSocket(host string) bool {
+	path, err := url.PathUnescape(host)
+
+	return err == nil && path != host && strings.HasPrefix(path, "/")
 }

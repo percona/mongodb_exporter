@@ -57,8 +57,21 @@ func TestParse(t *testing.T) {
 		})
 	}
 
-	for _, uri := range []string{"mongodb://usr:p%zz@127.0.0.1", "mongodb://127.0.0.1:port", "%"} {
+	for _, uri := range []string{
+		"mongodb://usr:p%zz@127.0.0.1", "mongodb://127.0.0.1:port", "%",
+		"mongodb://host%zz", "mongodb://ho%73t", "mongodb://%2Ftmp%2Fa.sock,host%zz",
+	} {
 		_, err := Parse(uri)
 		require.Error(t, err, uri)
+	}
+}
+
+func TestIsSocket(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, IsSocket("%2Ftmp%2Fa.sock"))
+	assert.True(t, IsSocket("%2ftmp%2fa.sock"))
+	for _, host := range []string{"", "127.0.0.1", "[fe80::1%25eth0]", "host%zz", "%2Ftmp%zz"} {
+		assert.False(t, IsSocket(host), host)
 	}
 }

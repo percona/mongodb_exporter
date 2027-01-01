@@ -153,9 +153,8 @@ func buildExporter(opts GlobalFlags, uri string, log *slog.Logger) *exporter.Exp
 		nodeName = net.JoinHostPort(uriParsed.Hostname(), uriParsed.Port())
 	default:
 		nodeName = uriParsed.Host
-		// The path to a UNIX domain socket is percent-encoded in the URI.
-		if path, err := url.PathUnescape(nodeName); err == nil {
-			nodeName = path
+		if mongouri.IsSocket(nodeName) {
+			nodeName, _ = url.PathUnescape(nodeName)
 		}
 	}
 
