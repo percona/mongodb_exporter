@@ -79,6 +79,10 @@ func TestSplitCluster(t *testing.T) {
 			"mongodb://user:pass@%2Ftmp%2Fa.sock/admin",
 			"mongodb://user:pass@%2Ftmp%2Fb.sock/admin",
 		},
+		"mongodb://server1,server2/db%25name": {
+			"mongodb://server1/db%25name",
+			"mongodb://server2/db%25name",
+		},
 		"mongodb://server1,mongodb://user:pass@server2,server3?arg=1&arg2=2,mongodb+srv://user:pass@server.example.com/db?replicaSet=rs1": {
 			"mongodb://server1",
 			"mongodb://user:pass@server2?arg=1&arg2=2",

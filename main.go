@@ -273,7 +273,7 @@ func parseURIList(uriList []string, logger *slog.Logger, splitCluster bool) []st
 				}
 				targetURI += host
 				if urlParsed.Path != "" {
-					targetURI += urlParsed.Path
+					targetURI += urlParsed.EscapedPath()
 				}
 				if urlParsed.RawQuery != "" {
 					targetURI += "?" + urlParsed.RawQuery
