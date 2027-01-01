@@ -146,6 +146,10 @@ In this case you can use the **/scrape** endpoint with the **target** parameter 
 ```sh
 GET /scrape?target=mongodb://127.0.0.1:27018
 ```
+To monitor an instance through a UNIX domain socket, percent-encode the path to the socket, as [MongoDB requires](https://www.mongodb.com/docs/manual/reference/connection-string/): `--mongodb.uri=mongodb://user:pass@%2Ftmp%2Fmongodb-27017.sock/admin`. Its target is then `mongodb://%2Ftmp%2Fmongodb-27017.sock`, and like any parameter it has to be URL-encoded in the request (Prometheus does that for you):
+```sh
+curl -G 'http://127.0.0.1:9216/scrape' --data-urlencode 'target=mongodb://%2Ftmp%2Fmongodb-27017.sock'
+```
 If your URI is prefixed by mongodb:// or mongodb+srv:// schema, any host not prefixed by it after comma is being treated as part of a cluster rather then as a standalone host. Thus clusters and standalone hosts can be combined like this:
 ```
 --mongodb.uri=mongodb+srv://user:pass@host1:27017,host2:27017,host3:27017/admin,mongodb://user2:pass2@host4:27018/admin

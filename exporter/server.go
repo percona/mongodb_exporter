@@ -19,7 +19,6 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -29,6 +28,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/exporter-toolkit/web"
 
+	"github.com/percona/mongodb_exporter/internal/mongouri"
 	"github.com/percona/mongodb_exporter/internal/redact"
 )
 
@@ -94,7 +94,7 @@ func multiTargetHandler(serverMap ServerMap) http.HandlerFunc {
 			if !strings.HasPrefix(targetHost, "mongodb://") {
 				targetHost = "mongodb://" + targetHost
 			}
-			if uri, err := url.Parse(targetHost); err == nil {
+			if uri, err := mongouri.Parse(targetHost); err == nil {
 				if e, ok := serverMap[uri.Host]; ok {
 					e.ServeHTTP(w, r)
 					return
@@ -180,7 +180,7 @@ func OverallTargetsHandler(exporters []*Exporter, logger *slog.Logger) http.Hand
 func buildServerMap(exporters []*Exporter, log *slog.Logger) ServerMap {
 	servers := make(ServerMap, len(exporters))
 	for _, e := range exporters {
-		if parsedURL, err := url.Parse(e.opts.URI); err == nil {
+		if parsedURL, err := mongouri.Parse(e.opts.URI); err == nil {
 			servers[parsedURL.Host] = e.Handler()
 		} else {
 			// The parse error is not logged: it quotes the URI cut short at the byte url.Parse

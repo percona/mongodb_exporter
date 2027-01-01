@@ -28,6 +28,7 @@ import (
 	"github.com/prometheus/common/promslog"
 
 	"github.com/percona/mongodb_exporter/exporter"
+	"github.com/percona/mongodb_exporter/internal/mongouri"
 	"github.com/percona/mongodb_exporter/internal/redact"
 )
 
@@ -143,7 +144,7 @@ func buildExporter(opts GlobalFlags, uri string, log *slog.Logger) *exporter.Exp
 	uri = buildURI(uri, opts.User, opts.Password)
 	log.Debug("Connection URI", "uri", redact.MongoURI(uri))
 
-	uriParsed, _ := url.Parse(uri)
+	uriParsed, _ := mongouri.Parse(uri)
 	var nodeName string
 	switch {
 	case uriParsed == nil:
@@ -152,6 +153,10 @@ func buildExporter(opts GlobalFlags, uri string, log *slog.Logger) *exporter.Exp
 		nodeName = net.JoinHostPort(uriParsed.Hostname(), uriParsed.Port())
 	default:
 		nodeName = uriParsed.Host
+		// The path to a UNIX domain socket is percent-encoded in the URI.
+		if path, err := url.PathUnescape(nodeName); err == nil {
+			nodeName = path
+		}
 	}
 
 	collStatsNamespaces := []string{}
@@ -255,7 +260,7 @@ func parseURIList(uriList []string, logger *slog.Logger, splitCluster bool) []st
 		// In this mode we split cluster strings into separate targets
 		separateURIs := []string{}
 		for _, hosturl := range URIs {
-			urlParsed, err := url.Parse(hosturl)
+			urlParsed, err := mongouri.Parse(hosturl)
 			if err != nil {
 				// The parse error is not logged: it quotes the URI cut short at the byte url.Parse
 				// choked on, and when that byte is "?" or "#" from the password, the quote keeps
